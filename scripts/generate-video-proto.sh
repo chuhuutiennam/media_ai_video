@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Generate Go bindings from the canonical video schema (internal/ai/proto/video.proto) and
 # copy that schema into the separate AI service repos when they are present:
-#   MEDIAPIPE_DIR (default ../mediapipe): change_background, loaded from src/mediapipe_video/video.proto
+#   MEDIAPIPE_DIR (default ../mediapipe): change_background, loaded from src/proto/video.proto
 #   GESTURE_DIR   (default ../gesture):   video_effects, loaded from src/proto/video.proto
 # Both repos compile messages only (--python_out) and register /video.VideoStream/Segment by hand,
 # so the commented rpc line in the canonical schema does not affect them.
@@ -28,5 +28,5 @@ sync_copy() {  # sync_copy <repo dir> <relative destination>...
     echo "synced: $repo/$dest"
   done
 }
-sync_copy "$MEDIAPIPE_DIR" src/mediapipe_video/video.proto src/proto/video.proto
+sync_copy "$MEDIAPIPE_DIR" src/proto/video.proto
 sync_copy "$GESTURE_DIR" src/proto/video.proto

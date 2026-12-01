@@ -487,9 +487,10 @@ main() {
       dir="$RUN_DIR/output/${leg,,}"
       encode_name="encode-${leg,,}"
 
+      # Keep the final one-tick marker visible in the MP4 edit list.
       start "$encode_name" ffmpeg -hide_banner -loglevel error -nostdin -y -f concat -safe 0 -i "$dir/output.ffconcat" \
         -vf 'pad=ceil(iw/2)*2:ceil(ih/2)*2' -enc_time_base 1:90000 -vsync vfr -an -c:v libx264 -threads 1 -pix_fmt yuv420p \
-        -movflags +faststart "$dir/output.mp4"
+        -movie_timescale 90000 -movflags +faststart "$dir/output.mp4"
       if ! wait "${PIDS[$encode_name]}"; then cat "$RUN_DIR/$encode_name.log" >&2; fail "encode $leg failed"; fi
       unset 'PIDS[$encode_name]'
       info "Video $leg: $dir/output.mp4"
