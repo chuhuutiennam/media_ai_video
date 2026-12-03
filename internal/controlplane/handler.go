@@ -135,23 +135,25 @@ func (s *Server) handleAnswer(c *gin.Context, callID string, event *SessionEvent
 	// Only ports without a listener belong to this request. Once a listener
 	// starts it owns the port and releases it AFTER closing its socket.
 	pendingPorts := make(map[int]bool)
+	var sessAccess *session.Session
 	rollback := func(status int, msg string) {
 		for p := range pendingPorts {
 			s.portAlloc.Release(p)
 		}
-		s.sessionMgr.Close(tcoreID)
-		if !singleLeg {
-			s.sessionMgr.Close(taccessID)
+		// A DELETE followed by ANSWER can reuse the ID while this request is
+		// still starting. Only release the instances created by this request.
+		s.sessionMgr.CloseSession(sessTCore)
+		if sessAccess != nil {
+			s.sessionMgr.CloseSession(sessAccess)
 		}
 		c.JSON(status, ErrorResponse{Error: msg})
 	}
 
-	var sessAccess *session.Session
 	if !singleLeg {
 		baseCfg.ID = taccessID
 		sessAccess, err = s.sessionMgr.Create(baseCfg)
 		if err != nil {
-			s.sessionMgr.Close(tcoreID)
+			s.sessionMgr.CloseSession(sessTCore)
 			switch {
 			case errors.Is(err, session.ErrDuplicateID):
 				c.JSON(http.StatusConflict, ErrorResponse{Error: err.Error()})

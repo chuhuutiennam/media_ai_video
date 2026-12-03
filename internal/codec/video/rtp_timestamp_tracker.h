@@ -9,8 +9,7 @@ public:
 
 private:
     bool     initialized_   = false;
-    uint32_t last_ts_       = 0;
-    uint64_t wrap_count_    = 0;
+    uint64_t highest_extended_ = 0;
     uint64_t base_extended_ = 0;
     bool     base_set_      = false;
 };

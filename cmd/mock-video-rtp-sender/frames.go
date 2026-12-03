@@ -8,6 +8,7 @@ import (
 	"image/png"
 	"os"
 	"path/filepath"
+	"slices"
 
 	"media-ai-gateway/internal/codec/video"
 )
@@ -62,10 +63,29 @@ func dumpFramesWithOptions(dir string, packets []timedPacket, debugPNG bool) err
 	defer decoder.Close()
 	var frames []sourceFrame
 	seen := make(map[uint32]bool)
-	firstTS := packets[0].Packet.Timestamp
+	// Gói không có payload (chỉ padding) không đưa vào decoder; seq của gói khác được trừ đi số gói padding
+	// có Seq nhỏ hơn (theo Seq, không theo thứ tự đến), nếu không decoder coi chỗ đó là mất gói và bỏ frame.
+	// Bản ghi lại (Duplicate) đã giải mã ở bản đầu. time_sec tính từ gói video đầu.
+	var padding []int64
+	var firstTS uint32
+	haveTS := false
+	for _, item := range packets {
+		switch {
+		case item.Duplicate:
+		case len(item.Packet.Payload) == 0:
+			padding = append(padding, item.Seq)
+		case !haveTS:
+			firstTS, haveTS = item.Packet.Timestamp, true
+		}
+	}
+	slices.Sort(padding)
 	for _, item := range packets {
 		p := item.Packet
-		if _, err := decoder.PushRTP(p.SequenceNumber, p.Timestamp, p.Marker, p.Payload); err != nil {
+		if item.Duplicate || len(p.Payload) == 0 {
+			continue
+		}
+		shift, _ := slices.BinarySearch(padding, item.Seq)
+		if _, err := decoder.PushRTP(p.SequenceNumber-uint16(shift), p.Timestamp, p.Marker, p.Payload); err != nil {
 			return err
 		}
 		for {

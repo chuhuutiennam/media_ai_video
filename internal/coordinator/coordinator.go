@@ -378,6 +378,7 @@ func (c *Coordinator) StartVideo(sess *session.Session) error {
 		InferFPS:            float64(inferFPS),
 		JPEGQuality:         c.cfg.VideoJPEGQuality,
 		SessionID:           sess.ID,
+		Generation:          sess.Generation,
 		StreamID:            streamID,
 		EffectType:          effect,
 		DisableSegmentation: gestureOnly,
@@ -510,7 +511,7 @@ func (c *Coordinator) startVideoJitterPump(sess *session.Session) {
 			case <-sess.Ctx.Done():
 				return
 			case pkt := <-jitterOut:
-				job := pipeline.VideoJob{SessionID: sess.ID, Packet: pkt}
+				job := pipeline.VideoJob{SessionID: sess.ID, Generation: sess.Generation, Packet: pkt}
 				_ = c.videoPool.Submit(sess.Ctx, job)
 			}
 		}

@@ -20,6 +20,9 @@ func TestCloseSessionIgnoresReusedID(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if old.Generation == 0 || fresh.Generation == 0 || old.Generation == fresh.Generation {
+		t.Fatalf("reused ID must get a new nonzero generation: old=%d fresh=%d", old.Generation, fresh.Generation)
+	}
 	if mgr.CloseSession(old) {
 		t.Fatal("CloseSession(old) closed the new session with the same ID")
 	}

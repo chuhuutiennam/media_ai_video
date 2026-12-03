@@ -4,8 +4,9 @@ package pipeline
 // Đại diện cho một MediaPacket (RTP video, H264) đã qua jitter buffer,
 // sẵn sàng đưa vào decode chain (AU assembler → depacketizer → ffmpeg decode).
 type VideoJob struct {
-	SessionID string
-	Packet    MediaPacket
+	SessionID  string
+	Generation uint64 // captured from the originating session, never looked up by ID
+	Packet     MediaPacket
 }
 
 // VideoFrame là một frame đã decode, resize về kích thước inference và

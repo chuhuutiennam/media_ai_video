@@ -39,6 +39,7 @@ phần còn lại của tài liệu này tập trung lab audio.
 |---|---|---|
 | `test-callback-e2e.sh` | Tự build + chạy + verify toàn bộ pipeline với **mock AI** | Go, curl, python3 |
 | `test-video-external-e2e.sh` | Video/PCAP với hai worker external; `--gesture-only` để kiểm tra riêng gesture | Go/CGO, FFmpeg, CMake, C++ MF, curl HTTP/2; xem [hướng dẫn](../docs/video-testing.md) |
+| `pcap-to-mp4.sh` | Trích một luồng video MF → gateway từ pcap gateway ghi thành MP4 (không mã hoá lại) kèm report mất gói/nhịp frame | Go trong mã nguồn; trên server dùng `pcap-video-extract` build sẵn (hoặc `--bin`); FFmpeg, python3; xem [hướng dẫn](../docs/video-testing.md) |
 | `test-realai-e2e.sh` | E2E với **AI thật**, đọc file G.711 60s thực, binaries đã build sẵn | Binaries + AI gRPC |
 
 ---

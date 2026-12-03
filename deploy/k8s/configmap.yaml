@@ -69,6 +69,23 @@ data:
       max_retry: 3
       retry_backoff_ms: 200
 
+    # Ghi pcap RTP để chẩn đoán (AF_PACKET, cổng rtp.port_start..port_end). Khi bật cần thêm vào
+    # deployment.yaml: capability NET_RAW cho container và volume ghi được tại output_dir.
+    # Ring AF_PACKET (2 chiều x ring_blocks x ring_block_size_kb, mặc định 16 MiB) là bộ nhớ kernel,
+    # không tính vào resources.limits.memory của pod: nút cần còn đủ RAM khi tăng ring.
+    pcap:
+      enabled: false
+      interface: net1               # macvlan nhận RTP từ MF/tCore
+      output_dir: /var/log/media-ai-gateway/pcap
+      queue_size: 8192
+      snaplen: 65535
+      ring_block_size_kb: 1024      # ring AF_PACKET mỗi chiều = ring_blocks x block; luỹ thừa của 2 trong 128..131072, cả ring ≤ 256 MiB
+      ring_blocks: 8                # >= 2: ring 1 block làm kernel bỏ gói mỗi lần gateway đọc block đó
+                                    # ring sai khi enabled: true → gateway không khởi động (config.Load báo pcap.ring_…)
+      rotate:
+        max_size_mb: 100
+        max_files: 10
+
     log:
       level: "info"
       format: "json"

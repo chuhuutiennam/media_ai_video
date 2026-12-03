@@ -34,6 +34,7 @@ const (
 // producer vẫn còn đang ghi vào channel tại thời điểm close.
 type Session struct {
 	ID          string
+	Generation  uint64 `json:"-"` // immutable, process-unique instance identity for queued work
 	SourceType  string // "raw_rtp" | "webrtc"
 	SSRC        uint32
 	PayloadType uint8

@@ -28,6 +28,8 @@ func main() {
 	input := flag.String("input", "", "image/video or PCAP/PCAPNG file (detected by magic bytes)")
 	inspect := flag.Bool("inspect", false, "describe input capture streams as JSON without sending")
 	pcapStream := flag.Int("pcap-stream", 0, "H264 stream index in capture; see --inspect")
+	keepDuplicates := flag.Bool("pcap-keep-duplicates", false, "replay duplicate capture packets too (a capture on lo records each packet twice); "+
+		"the gateway jitter buffer drops the copies, so the video E2E fails on jitter_duplicate_dropped_total")
 	framesDir := flag.String("frames-dir", "", "save original decoded frames and RTP timestamp index here")
 	playoutURL := flag.String("mf-start-url", "", "POST source-start to HTTP/2 MF after frame preparation, before RTP")
 	deferPNG := flag.Bool("defer-source-png", false, "MF exports source PNG debug after realtime capture; requires frames-dir and mf-start-url")
@@ -55,7 +57,7 @@ func main() {
 			}
 		}
 	} else {
-		err = send(*target, *width, *height, *fps, *duration, *input, uint32(*ssrc), *pcapStream, *framesDir, *playoutURL, *deferPNG, drop)
+		err = send(*target, *width, *height, *fps, *duration, *input, uint32(*ssrc), *pcapStream, *keepDuplicates, *framesDir, *playoutURL, *deferPNG, drop)
 	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -79,7 +81,7 @@ func parseDropPackets(list string) (map[int]bool, error) {
 	return drop, nil
 }
 
-func send(target string, width, height, fps int, duration time.Duration, input string, ssrc uint32, streamIndex int, framesDir string, playoutURL string, deferPNG bool, drop map[int]bool) error {
+func send(target string, width, height, fps int, duration time.Duration, input string, ssrc uint32, streamIndex int, keepDuplicates bool, framesDir string, playoutURL string, deferPNG bool, drop map[int]bool) error {
 	if duration <= 0 {
 		return fmt.Errorf("duration must be positive")
 	}
@@ -92,7 +94,7 @@ func send(target string, width, height, fps int, duration time.Duration, input s
 	var packets []timedPacket
 	var source *captureStream
 	if capture {
-		packets, source, err = capturePackets(input, streamIndex, duration)
+		packets, source, err = capturePackets(input, streamIndex, duration, keepDuplicates)
 	} else {
 		var frames [][]*rtp.Packet
 		frames, err = h264Frames(ctx, width, height, fps, duration, input, ssrc)
@@ -151,7 +153,7 @@ func send(target string, width, height, fps int, duration time.Duration, input s
 		if _, err := conn.Write(data); err != nil {
 			return err
 		}
-		if item.Packet.Marker {
+		if item.Packet.Marker && !item.Duplicate && len(item.Packet.Payload) > 0 {
 			frames++
 		}
 	}

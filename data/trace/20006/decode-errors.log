@@ -1,0 +1,10 @@
+[null @ 0x20f33c0] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 80 >= 80
+    Last message repeated 152 times
+[h264 @ 0x21d9600] missing picture in access unit with size 28
+[null @ 0x20f33c0] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 80 >= 80
+    Last message repeated 10 times
+[h264 @ 0x213ff40] no frame!
+[null @ 0x20f33c0] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 80 >= 80
+    Last message repeated 1 times
+[vist#0:0/h264 @ 0x2100200] [dec:h264 @ 0x20f40c0] Decoding error: Invalid data found when processing input
+[null @ 0x20f33c0] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 80 >= 80

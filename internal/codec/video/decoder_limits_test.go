@@ -151,14 +151,14 @@ func TestDecoder_BFrameTimestampsFollowFrames(t *testing.T) {
 		"-x264-params", "b-adapt=0:b-pyramid=none:scenecut=0:keyint=100", "-pix_fmt", "yuv420p", mp4)
 	run("ffmpeg", "-hide_banner", "-loglevel", "error", "-i", mp4, "-c", "copy", "-bsf:v", "h264_mp4toannexb", "-f", "h264", raw)
 	// pts theo thứ tự packet (= thứ tự decode) → RTP ts của từng AU (RTP ts = thời điểm hiển thị).
-	var pts []uint32
+	var pts []uint64
 	probe := run("ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "packet=pts_time", "-of", "csv=p=0", mp4)
 	for _, line := range strings.Fields(string(probe)) {
 		v, err := strconv.ParseFloat(strings.TrimSuffix(line, ","), 64)
 		if err != nil {
 			t.Fatal(err)
 		}
-		pts = append(pts, uint32(90000+v*90000+0.5))
+		pts = append(pts, uint64(v*90000+0.5))
 	}
 	data, err := os.ReadFile(raw)
 	if err != nil {
@@ -172,41 +172,87 @@ func TestDecoder_BFrameTimestampsFollowFrames(t *testing.T) {
 		t.Fatal("fixture không có B-frame (pts theo thứ tự decode đã tăng dần)")
 	}
 
-	packetizer := rtp.NewPacketizer(1200, 96, 0xC0FFEE, &codecs.H264Payloader{}, rtp.NewFixedSequencer(1), 90000)
+	want := append([]uint64(nil), pts...)
+	sort.Slice(want, func(i, j int) bool { return want[i] < want[j] })
+	for _, tc := range []struct {
+		name string
+		base uint64
+	}{{"ordinary", 90000}, {"zero_origin", 0}, {"wrap_with_reordered_b_frames", (uint64(1) << 32) - 18000}} {
+		t.Run(tc.name, func(t *testing.T) {
+			packetizer := rtp.NewPacketizer(1200, 96, 0xC0FFEE, &codecs.H264Payloader{}, rtp.NewFixedSequencer(1), 90000)
+			dec, err := NewDecoder(Config{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer dec.Close()
+			var got []*Frame
+			for i, nals := range aus {
+				for _, p := range packetizer.Packetize(annexBEncode(nals), 0) {
+					if _, err := dec.PushRTP(p.SequenceNumber, uint32(tc.base+pts[i]), p.Marker, p.Payload); err != nil {
+						t.Fatal(err)
+					}
+					for {
+						f, ok := dec.ReceiveFrame()
+						if !ok {
+							break
+						}
+						got = append(got, f)
+					}
+				}
+			}
+			if len(got) < len(want)/2 {
+				t.Fatalf("decode được quá ít frame: %d/%d", len(got), len(want))
+			}
+			for i, f := range got {
+				ext := tc.base + want[i]
+				if f.RTPTimestamp != uint32(ext) || f.ExtendedRTPTimestamp != ext {
+					t.Fatalf("frame %d: rtp_ts=%d ext=%d, want %d", i, f.RTPTimestamp, f.ExtendedRTPTimestamp, ext)
+				}
+				if wantMs := int64(want[i]-want[0]) * 1000 / 90000; f.TimestampMs != wantMs {
+					t.Fatalf("frame %d: timestamp_ms=%d, want %d", i, f.TimestampMs, wantMs)
+				}
+				if i > 0 && f.TimestampMs <= got[i-1].TimestampMs {
+					t.Fatalf("timestamp không tăng dần: frame %d=%d ms sau %d ms", i, f.TimestampMs, got[i-1].TimestampMs)
+				}
+			}
+		})
+	}
+}
+
+// Large but unambiguous presentation-time steps exercise multiple wraps with
+// only a short baseline fixture. Reset must also discard the previous epoch.
+func TestDecoder_MultipleTimestampWrapsAndReset(t *testing.T) {
+	requireFFmpeg(t)
+	groups := genH264RTPFrameGroups(t, 64, 64, 10, 2)
 	dec, err := NewDecoder(Config{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer dec.Close()
-	var got []*Frame
-	for i, nals := range aus {
-		for _, p := range packetizer.Packetize(annexBEncode(nals), 0) {
-			if _, err := dec.PushRTP(p.SequenceNumber, pts[i], p.Marker, p.Payload); err != nil {
-				t.Fatal(err)
-			}
-			for {
-				f, ok := dec.ReceiveFrame()
-				if !ok {
-					break
+	const step = uint64(1) << 30 // less than the half-cycle ambiguity boundary
+	for pass := 0; pass < 2; pass++ {
+		var frames int
+		for i, packets := range groups {
+			for _, p := range packets {
+				if _, err := dec.PushRTP(p.SequenceNumber, uint32(uint64(i)*step), p.Marker, p.Payload); err != nil {
+					t.Fatal(err)
 				}
-				got = append(got, f)
+				for {
+					f, ok := dec.ReceiveFrame()
+					if !ok {
+						break
+					}
+					ext := uint64(frames) * step
+					if f.ExtendedRTPTimestamp != ext || f.RTPTimestamp != uint32(ext) || f.TimestampMs != int64(ext*1000/90000) {
+						t.Fatalf("pass %d frame %d: rtp=%d ext=%d ms=%d, want ext=%d", pass, frames, f.RTPTimestamp, f.ExtendedRTPTimestamp, f.TimestampMs, ext)
+					}
+					frames++
+				}
 			}
 		}
-	}
-	want := append([]uint32(nil), pts...)
-	sort.Slice(want, func(i, j int) bool { return want[i] < want[j] })
-	if len(got) < len(want)/2 {
-		t.Fatalf("decode được quá ít frame: %d/%d", len(got), len(want))
-	}
-	for i, f := range got {
-		if f.RTPTimestamp != want[i] || f.ExtendedRTPTimestamp != uint64(want[i]) {
-			t.Fatalf("frame %d: rtp_ts=%d ext=%d, want %d", i, f.RTPTimestamp, f.ExtendedRTPTimestamp, want[i])
+		if frames != len(groups) || uint64(frames-1)*step < uint64(2)<<32 {
+			t.Fatalf("fixture must decode through multiple wraps: frames=%d groups=%d", frames, len(groups))
 		}
-		if wantMs := int64(want[i]-want[0]) * 1000 / 90000; f.TimestampMs != wantMs {
-			t.Fatalf("frame %d: timestamp_ms=%d, want %d", i, f.TimestampMs, wantMs)
-		}
-		if i > 0 && f.TimestampMs <= got[i-1].TimestampMs {
-			t.Fatalf("timestamp không tăng dần: frame %d=%d ms sau %d ms", i, f.TimestampMs, got[i-1].TimestampMs)
-		}
+		dec.Reset()
 	}
 }

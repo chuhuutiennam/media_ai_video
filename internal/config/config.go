@@ -264,7 +264,11 @@ type PCAPSection struct {
 	OutputDir string `yaml:"output_dir"` // e.g. "/var/log/media-ai-gateway/pcap"
 	QueueSize int    `yaml:"queue_size"` // bounded capture queue per direction; default 8192
 	SnapLen   int    `yaml:"snaplen"`    // max bytes per packet; default 65535
-	Rotate    struct {
+	// Ring AF_PACKET mỗi chiều: ring_blocks block × ring_block_size_kb KiB (mặc định 8 × 1024).
+	// Kernel bỏ gói khi không còn block trống, nên cần ≥ 2 block; xem pcap.Config.ValidateRing.
+	RingBlockSizeKB int `yaml:"ring_block_size_kb"` // luỹ thừa của 2 trong 128..131072; 0 = 1024
+	RingBlocks      int `yaml:"ring_blocks"`        // 2..1024; 0 = 8
+	Rotate          struct {
 		MaxSizeMB int `yaml:"max_size_mb"` // rotate when file exceeds this; 0 = no rotation
 		MaxFiles  int `yaml:"max_files"`   // keep at most N files per direction; 0 = unlimited
 	} `yaml:"rotate"`
@@ -473,6 +477,11 @@ func Load(path string) (GatewayConfig, error) {
 	}
 	if v := cfg.Session.ReuseWaitMs; v < 1 || v > 60000 {
 		return GatewayConfig{}, fmt.Errorf("session.reuse_wait_ms must be 1..60000, got %d", v)
+	}
+	if cfg.PCAP.Enabled {
+		if err := cfg.ToPCAPConfig().ValidateRing(); err != nil {
+			return GatewayConfig{}, fmt.Errorf("pcap.%w", err)
+		}
 	}
 	if cfg.RTP.PortReuseDelayMs < 0 {
 		return GatewayConfig{}, fmt.Errorf("rtp.port_reuse_delay_ms must be >= 0, got %d", cfg.RTP.PortReuseDelayMs)
@@ -734,12 +743,14 @@ func (c GatewayConfig) ToDCSFAddrs() []string {
 // PortMin/PortMax lấy từ RTP config để capture đúng port pool của gateway.
 func (c GatewayConfig) ToPCAPConfig() pcap.Config {
 	return pcap.Config{
-		Interface: c.PCAP.Interface,
-		OutputDir: c.PCAP.OutputDir,
-		PortMin:   uint16(c.RTP.PortStart), //nolint:gosec
-		PortMax:   uint16(c.RTP.PortEnd),   //nolint:gosec
-		QueueSize: c.PCAP.QueueSize,
-		SnapLen:   uint32(c.PCAP.SnapLen), //nolint:gosec
+		Interface:       c.PCAP.Interface,
+		OutputDir:       c.PCAP.OutputDir,
+		PortMin:         uint16(c.RTP.PortStart), //nolint:gosec
+		PortMax:         uint16(c.RTP.PortEnd),   //nolint:gosec
+		QueueSize:       c.PCAP.QueueSize,
+		SnapLen:         uint32(c.PCAP.SnapLen), //nolint:gosec
+		RingBlockSizeKB: c.PCAP.RingBlockSizeKB,
+		RingBlocks:      c.PCAP.RingBlocks,
 		Rotate: pcap.RotateConfig{
 			MaxSizeMB: c.PCAP.Rotate.MaxSizeMB,
 			MaxFiles:  c.PCAP.Rotate.MaxFiles,

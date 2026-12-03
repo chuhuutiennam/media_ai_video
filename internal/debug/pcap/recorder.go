@@ -4,6 +4,7 @@ package pcap
 
 import (
 	"fmt"
+	"net"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -18,30 +19,43 @@ import (
 // and writes them to separate PCAP files via dedicated writer goroutines.
 //
 // Ingress socket: BPF filter "udp dst portrange PortMin-PortMax"
-//   → packets arriving from MF into the gateway's port pool.
+//
+//	→ packets arriving from MF into the gateway's port pool.
 //
 // Egress socket:  BPF filter "udp src portrange PortMin-PortMax"
-//   → packets sent by the gateway back to MF (paced TTS audio).
+//
+//	→ packets sent by the gateway back to MF (paced TTS audio).
 //
 // Both capture loops and both writers run independently; if either queue fills,
 // PCAP packets are dropped (drop counter incremented) without affecting the
-// RTP data plane.
+// RTP data plane. Packets the kernel drops because the ring is full are read
+// from PACKET_STATISTICS (KernelDropped) and logged as a warning while capturing.
 type Recorder struct {
 	cfg Config
 
+	// Sockets opened by New; Start hands them to the capture loops, which own and close them.
 	ingressTP *afpacket.TPacket
 	egressTP  *afpacket.TPacket
+	// Filters, attached again when a capture loop reopens its socket.
+	ingressBPF []bpf.RawInstruction
+	egressBPF  []bpf.RawInstruction
 
 	ingressQ chan capturedPacket
 	egressQ  chan capturedPacket
 
-	stopCh chan struct{}
-	wg     sync.WaitGroup
+	stopCh    chan struct{}
+	stopOnce  sync.Once
+	captureWG sync.WaitGroup
+	writerWG  sync.WaitGroup
 
-	packets   atomic.Uint64
-	bytes     atomic.Uint64
-	dropped   atomic.Uint64
-	writeErrs atomic.Uint64
+	statsEvery time.Duration // how often capture loops read kernel drop counters; 0 → 10 s
+
+	packets       atomic.Uint64
+	bytes         atomic.Uint64
+	dropped       atomic.Uint64
+	writeErrs     atomic.Uint64
+	kernelDropped atomic.Uint64
+	ringFreezes   atomic.Uint64
 }
 
 // New creates a Recorder. Call Start() to begin capture.
@@ -53,35 +67,32 @@ func New(cfg Config) (*Recorder, error) {
 	if cfg.Interface == "" {
 		return nil, fmt.Errorf("pcap: interface must be specified")
 	}
+	if err := cfg.ValidateRing(); err != nil {
+		return nil, fmt.Errorf("pcap: %w", err)
+	}
 
-	ingressTP, err := newTPacket(cfg.Interface)
+	ingressBPF := udpDstPortRangeBPF(cfg.PortMin, cfg.PortMax)
+	ingressTP, err := openSocket(cfg, ingressBPF)
 	if err != nil {
 		return nil, fmt.Errorf("pcap: ingress socket: %w", err)
 	}
-	if err := ingressTP.SetBPF(udpDstPortRangeBPF(cfg.PortMin, cfg.PortMax)); err != nil {
-		ingressTP.Close()
-		return nil, fmt.Errorf("pcap: ingress BPF: %w", err)
-	}
-
-	egressTP, err := newTPacket(cfg.Interface)
+	egressBPF := udpSrcPortRangeBPF(cfg.PortMin, cfg.PortMax)
+	egressTP, err := openSocket(cfg, egressBPF)
 	if err != nil {
 		ingressTP.Close()
 		return nil, fmt.Errorf("pcap: egress socket: %w", err)
 	}
-	if err := egressTP.SetBPF(udpSrcPortRangeBPF(cfg.PortMin, cfg.PortMax)); err != nil {
-		ingressTP.Close()
-		egressTP.Close()
-		return nil, fmt.Errorf("pcap: egress BPF: %w", err)
-	}
 
 	qs := cfg.queueSize()
 	return &Recorder{
-		cfg:       cfg,
-		ingressTP: ingressTP,
-		egressTP:  egressTP,
-		ingressQ:  make(chan capturedPacket, qs),
-		egressQ:   make(chan capturedPacket, qs),
-		stopCh:    make(chan struct{}),
+		cfg:        cfg,
+		ingressTP:  ingressTP,
+		egressTP:   egressTP,
+		ingressBPF: ingressBPF,
+		egressBPF:  egressBPF,
+		ingressQ:   make(chan capturedPacket, qs),
+		egressQ:    make(chan capturedPacket, qs),
+		stopCh:     make(chan struct{}),
 	}, nil
 }
 
@@ -91,51 +102,122 @@ func (r *Recorder) Start() {
 	iw := newPcapWriter(r.cfg, "ingress", r.ingressQ, &r.packets, &r.bytes, &r.writeErrs)
 	ew := newPcapWriter(r.cfg, "egress", r.egressQ, &r.packets, &r.bytes, &r.writeErrs)
 
-	r.wg.Add(4)
-	go func() { defer r.wg.Done(); r.captureLoop(r.ingressTP, r.ingressQ) }()
-	go func() { defer r.wg.Done(); r.captureLoop(r.egressTP, r.egressQ) }()
-	go func() { defer r.wg.Done(); iw.Run() }()
-	go func() { defer r.wg.Done(); ew.Run() }()
+	ingressTP, egressTP := r.ingressTP, r.egressTP
+	r.ingressTP, r.egressTP = nil, nil // owned by the capture loops from here on
+	r.captureWG.Add(2)
+	go func() { defer r.captureWG.Done(); r.captureLoop(ingressTP, r.ingressBPF, r.ingressQ, "ingress") }()
+	go func() { defer r.captureWG.Done(); r.captureLoop(egressTP, r.egressBPF, r.egressQ, "egress") }()
+	r.writerWG.Add(2)
+	go func() { defer r.writerWG.Done(); iw.Run() }()
+	go func() { defer r.writerWG.Done(); ew.Run() }()
 
 	zap.L().Info("pcap: capture started",
 		zap.String("interface", r.cfg.Interface),
 		zap.Uint16("port_min", r.cfg.PortMin),
 		zap.Uint16("port_max", r.cfg.PortMax),
 		zap.String("output_dir", r.cfg.OutputDir),
+		zap.Int("ring_block_size_kb", r.cfg.ringBlockSize()>>10),
+		zap.Int("ring_blocks", r.cfg.ringBlocks()),
 	)
 }
 
-// Stop signals all goroutines to exit and waits for them to finish.
-func (r *Recorder) Stop() {
+// Stop signals all goroutines to exit, waits for them and logs the final counters. Calling it again
+// does nothing.
+//
+// The capture loops read straight from the mmap'd rings, so each loop closes its own socket when it
+// exits: closing a socket under a running read unmaps the ring and crashes the process ("unexpected
+// fault address"). A loop notices stopCh within one poll timeout (100 ms).
+func (r *Recorder) Stop() { r.stopOnce.Do(r.stop) }
+
+func (r *Recorder) stop() {
 	close(r.stopCh)
-	// Close sockets — unblocks ZeroCopyReadPacketData.
-	r.ingressTP.Close()
-	r.egressTP.Close()
-	// Close queues after capture loops exit so writers drain cleanly.
-	r.wg.Wait() // wait for capture loops (they close queues on exit)
+	r.captureWG.Wait() // loops read the final kernel counters, close their sockets and queues on exit
+	if r.ingressTP != nil { // never started: no loop owns the sockets
+		r.ingressTP.Close()
+		r.egressTP.Close()
+	}
+	r.writerWG.Wait() // writers drain the closed queues
 	st := r.Stats()
 	zap.L().Info("pcap: capture stopped",
 		zap.Uint64("packets", st.Packets),
 		zap.Uint64("bytes", st.Bytes),
 		zap.Uint64("dropped", st.Dropped),
 		zap.Uint64("write_errors", st.WriteErrs),
+		zap.Uint64("kernel_dropped", st.KernelDropped),
+		zap.Uint64("ring_freezes", st.RingFreezes),
 	)
 }
 
-// Stats returns a snapshot of capture counters.
+// Stats returns a snapshot of capture counters. Kernel counters are refreshed by the capture
+// loops every statsEvery and when they exit.
 func (r *Recorder) Stats() Stats {
 	return Stats{
-		Packets:   r.packets.Load(),
-		Bytes:     r.bytes.Load(),
-		Dropped:   r.dropped.Load(),
-		WriteErrs: r.writeErrs.Load(),
+		Packets:       r.packets.Load(),
+		Bytes:         r.bytes.Load(),
+		Dropped:       r.dropped.Load(),
+		WriteErrs:     r.writeErrs.Load(),
+		KernelDropped: r.kernelDropped.Load(),
+		RingFreezes:   r.ringFreezes.Load(),
 	}
 }
 
-// captureLoop reads packets from tp and enqueues them. Exits when tp is closed
-// or stopCh is closed; then closes q so the corresponding writer goroutine exits.
-func (r *Recorder) captureLoop(tp *afpacket.TPacket, q chan<- capturedPacket) {
+// kernelCounters holds one socket's PACKET_STATISTICS totals already added to the recorder.
+type kernelCounters struct {
+	direction      string
+	drops, freezes uint32 // the kernel counters are 32-bit; deltas are taken modulo 2^32
+}
+
+// readKernelStats adds the socket's new kernel drops and ring freezes to the recorder counters
+// and, when warn is set, logs a warning if the kernel dropped packets since the last read.
+func (r *Recorder) readKernelStats(tp *afpacket.TPacket, k *kernelCounters, warn bool) {
+	v1, v3, err := tp.SocketStats()
+	if err != nil {
+		zap.L().Debug("pcap: socket stats", zap.String("direction", k.direction), zap.Error(err))
+		return
+	}
+	// Only the counters of the TPACKET version in use are non-zero.
+	drops := uint32(v1.Drops()) + uint32(v3.Drops())
+	freezes := uint32(v3.QueueFreezes())
+	newDrops := drops - k.drops
+	r.kernelDropped.Add(uint64(newDrops))
+	r.ringFreezes.Add(uint64(freezes - k.freezes))
+	k.drops, k.freezes = drops, freezes
+	if warn && newDrops > 0 {
+		zap.L().Warn("pcap: packets dropped",
+			zap.String("direction", k.direction),
+			zap.Uint32("kernel_dropped", newDrops),
+			zap.Uint32("kernel_dropped_total", drops),
+			zap.Uint32("ring_freezes_total", freezes),
+			zap.Int("ring_block_size_kb", r.cfg.ringBlockSize()>>10),
+			zap.Int("ring_blocks", r.cfg.ringBlocks()),
+		)
+	}
+}
+
+func (r *Recorder) statsInterval() time.Duration {
+	if r.statsEvery <= 0 {
+		return 10 * time.Second
+	}
+	return r.statsEvery
+}
+
+// pollErrorPause is how often a capture loop whose socket failed checks whether it can reopen it.
+const pollErrorPause = 100 * time.Millisecond
+
+// captureLoop reads packets from tp, which it owns, and enqueues them; on POLLERR it replaces tp (see
+// reopen). It exits when stopCh is closed or a read fails otherwise, then reads the final kernel
+// counters, closes its socket and closes q so the corresponding writer exits.
+func (r *Recorder) captureLoop(tp *afpacket.TPacket, filter []bpf.RawInstruction, q chan<- capturedPacket, direction string) {
 	defer close(q)
+	k := kernelCounters{direction: direction}
+	defer func() {
+		if tp != nil { // nil: Stop came while reopening, the failed socket is already closed
+			r.readKernelStats(tp, &k, false)
+			tp.Close()
+		}
+	}()
+	every := r.statsInterval()
+	next := time.Now().Add(every)
 	snapLen := int(r.cfg.snapLen())
 	for {
 		select {
@@ -143,13 +225,26 @@ func (r *Recorder) captureLoop(tp *afpacket.TPacket, q chan<- capturedPacket) {
 			return
 		default:
 		}
+		if now := time.Now(); !now.Before(next) {
+			r.readKernelStats(tp, &k, true)
+			next = now.Add(every)
+		}
 
 		data, ci, err := tp.ZeroCopyReadPacketData()
 		if err != nil {
-			if err == afpacket.ErrTimeout {
+			switch err {
+			case afpacket.ErrTimeout:
 				continue
+			case afpacket.ErrPoll:
+				if tp = r.reopen(tp, filter, &k); tp == nil {
+					return
+				}
+				continue
+			default:
+				zap.L().Warn("pcap: capture read failed, stopping this direction",
+					zap.String("direction", direction), zap.Error(err))
+				return
 			}
-			return
 		}
 
 		// ZeroCopyReadPacketData returns a slice into the ring buffer that is
@@ -177,13 +272,87 @@ func (r *Recorder) captureLoop(tp *afpacket.TPacket, q chan<- capturedPacket) {
 	}
 }
 
-// newTPacket creates an AF_PACKET socket on iface with a 8 MiB ring buffer.
-func newTPacket(iface string) (*afpacket.TPacket, error) {
+// reopen replaces a socket that reports POLLERR and returns the new one, or nil if Stop is called
+// first. POLLERR means the interface went down (maybe up again by now) or was removed: afpacket cannot
+// clear the socket error, so every later poll fails at once, and a socket bound to a removed interface
+// never receives again. reopen closes the socket and every pollErrorPause checks whether the interface
+// exists and is up, then opens a new socket with the same filter. Packets in the old ring's unfinished
+// block, and those arriving until the new socket is open and drained, are not captured.
+func (r *Recorder) reopen(tp *afpacket.TPacket, filter []bpf.RawInstruction, k *kernelCounters) *afpacket.TPacket {
+	zap.L().Warn("pcap: capture socket error, reopening",
+		zap.String("direction", k.direction), zap.String("interface", r.cfg.Interface))
+	r.readKernelStats(tp, k, true)
+	tp.Close()
+	lastErr := ""
+	for {
+		select {
+		case <-r.stopCh:
+			return nil
+		case <-time.After(pollErrorPause):
+		}
+		ntp, err := r.openWhenUp(filter)
+		if err != nil {
+			if err.Error() != lastErr { // one line per cause, not one every pollErrorPause
+				zap.L().Warn("pcap: cannot reopen capture socket yet",
+					zap.String("direction", k.direction), zap.Error(err))
+				lastErr = err.Error()
+			}
+			continue
+		}
+		*k = kernelCounters{direction: k.direction} // a new socket counts from zero
+		zap.L().Info("pcap: capture socket reopened", zap.String("direction", k.direction))
+		return ntp
+	}
+}
+
+// openWhenUp opens a filtered socket once cfg.Interface exists and is up: a socket bound to a down
+// interface reports POLLERR again straight away.
+func (r *Recorder) openWhenUp(filter []bpf.RawInstruction) (*afpacket.TPacket, error) {
+	iface, err := net.InterfaceByName(r.cfg.Interface)
+	if err != nil {
+		return nil, err
+	}
+	if iface.Flags&net.FlagUp == 0 {
+		return nil, fmt.Errorf("interface %s is down", r.cfg.Interface)
+	}
+	return openSocket(r.cfg, filter)
+}
+
+// drainLimit bounds how long openSocket discards what a new socket queued before its filter: the
+// kernel hands over the block open at that moment within the 64 ms block timeout.
+const drainLimit = 100 * time.Millisecond
+
+// openSocket opens an AF_PACKET socket with filter attached. Between creating the socket and
+// attaching the filter the kernel queues every frame on the interface (ARP, SIP, other ports), so
+// openSocket reads and discards the ring for up to drainLimit, or until it is empty for one poll
+// timeout; packets that pass the filter in that time are discarded too.
+func openSocket(cfg Config, filter []bpf.RawInstruction) (*afpacket.TPacket, error) {
+	tp, err := newTPacket(cfg)
+	if err != nil {
+		return nil, err
+	}
+	if err := tp.SetBPF(filter); err != nil {
+		tp.Close()
+		return nil, fmt.Errorf("BPF: %w", err)
+	}
+	for deadline := time.Now().Add(drainLimit); time.Now().Before(deadline); {
+		if _, _, err := tp.ZeroCopyReadPacketData(); err != nil {
+			break // ErrTimeout: empty; ErrPoll: interface down, the capture loop reopens the socket
+		}
+	}
+	return tp, nil
+}
+
+// newTPacket creates an AF_PACKET socket on cfg.Interface with a ring of cfg.ringBlocks() blocks of
+// cfg.ringBlockSize() bytes (default 8 x 1 MiB). With TPACKET_V3 the kernel hands a whole block to
+// user space (when full or after the 64 ms block timeout) and drops packets while no block is free:
+// a single block dropped packets every time the capture loop held it.
+func newTPacket(cfg Config) (*afpacket.TPacket, error) {
 	return afpacket.NewTPacket(
-		afpacket.OptInterface(iface),
-		afpacket.OptFrameSize(65536),
-		afpacket.OptBlockSize(1<<23), // 8 MiB
-		afpacket.OptNumBlocks(1),
+		afpacket.OptInterface(cfg.Interface),
+		afpacket.OptFrameSize(frameSize),
+		afpacket.OptBlockSize(cfg.ringBlockSize()),
+		afpacket.OptNumBlocks(cfg.ringBlocks()),
 		afpacket.OptPollTimeout(100*time.Millisecond),
 	)
 }

@@ -240,6 +240,173 @@ bị mất; rollback trả port hai lần; video startup lỗi vẫn ACK; queue 
 vào payload; script thiếu sender/config và có thể báo PASS mà thiếu một phía. Bài lab hiện
 kiểm tra thêm packet/frame/callback đầy đủ, metrics video và RTP port sau DELETE.
 
+## Kiểm tra đầu vào video MF từ pcap
+
+Dùng khi cần biết video MF gửi sang gateway có đúng không (hình, độ phân giải, mất gói, nhịp
+frame), độc lập với decoder và AI của gateway. `scripts/pcap-to-mp4.sh` ráp lại đúng các byte
+H264 trong RTP và đóng thành MP4 **không mã hoá lại** (`ffmpeg -c copy`).
+
+Trong mã nguồn (máy dev, lab) script tự `go build` công cụ: đi thẳng tới bước 1. Trên server hoặc pod
+chỉ có binary gateway và `scripts/` (không có `go.mod`) thì chuẩn bị trước, nếu không script báo
+`no prebuilt pcap-video-extract found` (bản script cũ: `go: go.mod file not found`).
+
+**Chuẩn bị trên server**
+
+- Trên máy có mã nguồn, build `pcap-video-extract`. Công cụ là Go thuần (không cần CGO) nên chạy được
+  trên mọi Linux cùng kiến trúc; `uname -m` trên server ra `aarch64` thì dùng `GOARCH=arm64`:
+
+  ```bash
+  CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o pcap-video-extract ./cmd/pcap-video-extract
+  ```
+
+  ```powershell
+  $env:CGO_ENABLED='0'; $env:GOOS='linux'; $env:GOARCH='amd64'
+  go build -trimpath -ldflags="-s -w" -o pcap-video-extract ./cmd/pcap-video-extract
+  ```
+
+- Chép `pcap-video-extract` và `scripts/pcap-to-mp4.sh` lên server (scp, `kubectl cp`…) theo cấu trúc
+  `<thư mục>/pcap-video-extract` và `<thư mục>/scripts/pcap-to-mp4.sh` (ví dụ `rtpgw/`), rồi
+  `chmod +x <thư mục>/pcap-video-extract`. Script tìm binary cạnh script, ở thư mục cha của `scripts/`,
+  rồi trong `PATH`, và in `using prebuilt <đường dẫn>` ra stderr. Công cụ thay đổi thì chép lại bản mới.
+- Kiểm trên server: `bash --version` (cần ≥ 4.4) và `command -v ffmpeg ffprobe python3`. `--list` chỉ
+  cần bash và binary; đóng MP4 cần cả ba công cụ, thiếu thì xem mục Lưu ý bên dưới.
+- Chạy từ `<thư mục>` bằng `bash scripts/pcap-to-mp4.sh …`; `sh` chỉ chạy được khi `sh` là bash (như
+  RHEL). Thử nhanh: `bash scripts/pcap-to-mp4.sh --list <file pcap>`.
+
+1. Bật ghi pcap trong file cấu hình gateway. Mặc định tắt; chỉ chạy trên Linux; gateway cần
+   quyền `CAP_NET_RAW` (chạy bằng root hoặc `setcap cap_net_raw+ep <binary>`).
+
+   ```yaml
+   pcap:
+     enabled: true
+     interface: net1                          # interface nhận RTP từ MF (xem ip -br addr)
+     output_dir: /var/log/media-ai-gateway/pcap
+     rotate:
+       max_size_mb: 100
+       max_files: 10
+   ```
+
+   `interface` là interface nhận RTP từ MF: pod k8s dùng macvlan `net1` (`deploy/k8s/configmap.yaml`),
+   `config/gateway-video-ims.yaml` để `eth0`; kiểm bằng `ip -br addr` trên máy chạy gateway. Bật trong
+   pod còn cần capability `NET_RAW` cho container và volume ghi được tại `output_dir` (xem chú thích
+   `pcap` trong configmap).
+
+   Gateway ghi `ingress-YYYYMMDD-HHMMSS-NNNN.pcap` (gói tới dải `rtp.port_start..port_end`, tức
+   MF → gateway) và `egress-…`. Các file bị chia nhỏ được nối theo thời gian khi truyền cùng lúc.
+
+2. Liệt kê các luồng, mỗi cuộc gọi một dòng:
+
+   ```bash
+   bash scripts/pcap-to-mp4.sh --list /var/log/media-ai-gateway/pcap/ingress-*.pcap
+   ```
+
+3. Trích một luồng theo `IDX`, hoặc theo cổng `tcore_video_rtp_port` mà gateway trả trong
+   ANSWER. Cổng được cấp lại cho cuộc gọi khác sau `rtp.port_reuse_delay_ms`, nên khi một cổng
+   có nhiều cuộc gọi thì thêm `--at`; công cụ lấy cuộc gọi gần thời điểm đó nhất, trong vòng 10 s.
+   Nếu nhiều cuộc gọi cùng gần nhất (ví dụ hai luồng chồng thời gian cùng chứa `--at`) thì công cụ báo
+   lỗi và liệt kê các `--stream` để chọn.
+   `--at` nhận:
+   - nguyên trường `ts` của log gateway (RFC3339 có múi giờ, ví dụ `2026-12-02T14:57:21.123456+07:00`): cách chắc chắn nhất;
+   - hoặc `HH:MM:SS[.mmm]` theo múi giờ của máy chạy script. Log gateway ghi giờ địa phương của máy
+     chạy gateway, nên nếu hai máy khác múi giờ thì đặt `TZ` cho script (ví dụ `TZ=Asia/Ho_Chi_Minh`).
+     Capture qua nửa đêm vẫn tìm đúng ngày của từng cuộc gọi.
+
+   `--list` và các dòng in ra dùng cùng múi giờ đó, kèm độ lệch (`…+07:00`).
+   `--stream` không đi cùng `--port`/`--at`, `--at` cần `--port`, `--json` chỉ dùng với `--list`;
+   dùng sai sẽ báo lỗi.
+
+   ```bash
+   bash scripts/pcap-to-mp4.sh --stream 1 --out /tmp/mf-check ingress-*.pcap
+   bash scripts/pcap-to-mp4.sh --port 20010 --at 2026-12-02T14:57:21.123456+07:00 --out /tmp/mf-check ingress-*.pcap
+   TZ=Asia/Ho_Chi_Minh bash scripts/pcap-to-mp4.sh --port 20010 --at 14:57:21 ingress-*.pcap
+   ```
+
+   Không có `--out` thì kết quả nằm ở `${TMPDIR:-/tmp}/pcap-to-mp4-<thời gian>`; đường dẫn tuyệt
+   đối được in ra và ghi trong `report.json`.
+
+| File trong `--out` | Nội dung |
+|---|---|
+| `output.mp4` | Video MF gửi, đóng gói lại không mã hoá; fps = `timing.fps` |
+| `stream.h264` | Bitstream Annex-B ráp từ RTP |
+| `report.json` | Kết quả kiểm tra, xem bên dưới |
+
+Đọc `report.json`:
+
+- `stream.seq`: `lost`, `duplicate`, `reordered`; `lost_seq_list`: các seq bị mất (16 bit, như Wireshark).
+  `duplicate` chỉ đếm bản ghi lại của cùng một gói (cùng seq, RTP timestamp và độ dài payload); gói khác
+  mang seq đã có (sender bắt đầu lại với dãy số chồng lên) được giữ.
+  `restarts`: số lần sender bắt đầu lại dãy số (không tính là mất gói): seq nhảy xa (tiến ≥ 3000 hoặc
+  lùi > 100), hoặc lùi tới 100 vào một seq đã có gói khác, và gói kế tiếp nối tiếp nó, theo RFC 3550; gói
+  sau chỗ bắt đầu lại được xếp sau seq lớn nhất. Một gói lẻ nhảy lùi xa vào dải seq đã thấy là gói đến
+  rất muộn hoặc trùng (dưới seq đầu tiên thì vẫn là bắt đầu lại, gói ngay sau nó bị mất); nhảy tiến xa
+  không được xác nhận vẫn tính là bắt đầu lại (thường do mất rất nhiều gói liền);
+  gói có giờ bắt lùi (file chồng nhau) rơi vào dải seq đã thấy không bao giờ là bắt đầu lại (dưới seq đầu
+  tiên, như khi đồng hồ máy bắt bị chỉnh lùi, thì xét như gói nhảy xa khác). Không nhận ra được: sender bắt
+  đầu lại lùi tới 100 đúng vào seq của một gói đã mất; gói đầu dãy mới thành gói đến muộn, dãy mới tính từ
+  gói thứ hai. Frame chưa có marker ngay trước chỗ
+  bắt đầu lại bị tính là hỏng. Gói RTP chỉ có padding/keepalive vẫn tính là có (không phải mất).
+- `stream.time_backwards`: số gói có giờ bắt lùi, thường do truyền các file chồng thời gian nhau
+  (cùng một file truyền hai lần thì chỉ đọc một lần). Công cụ đọc lần lượt từng file, không trộn theo giờ
+  bắt, nên không hỗ trợ file chồng nhau (bản sao khác tên, file của pod khác, tcpdump cùng lúc với file
+  gateway): chồng từ 62538 gói trở lên thì gói trùng không được nhận ra (frame bị đếm hai lần), và file sau
+  chứa lại cuộc gọi trước bị gắn vào luồng của cuộc gọi mới nhất cùng flow. Các file gateway xoay vòng
+  không chồng nhau.
+- `h264.broken_frames`, `broken_frame_list`: frame thiếu gói, hoặc thiếu slice đầu dù không mất gói
+  (`missing_first_slice`: capture bắt đầu giữa frame nhiều slice; frame mở ngay sau chỗ mất gói chỉ tính
+  là hỏng vì slice đầu có thể đã mất ở đó). NAL thiếu mảnh bị bỏ hẳn, nên mất
+  gói không làm tăng `mp4.decode_error_lines`; số đó chỉ đếm lỗi nằm trong chính bitstream MF gửi.
+  `dropped_nals` là số tối thiểu (sau chỗ mất gói không biết mảnh lẻ thuộc NAL nào).
+- `h264.repeated_timestamps`: frame mới (sau marker) dùng lại RTP timestamp của frame trước.
+- `timing`: `fps`, `gaps` (khoảng RTP > 2× trung vị: MF bỏ frame; khoảng giờ bắt > 3× trung vị:
+  gửi trễ), `first_idr_frame`, `max_frames_between_idr` (tính cả đoạn sau IDR cuối). Khoảng RTP tính
+  theo thứ tự hiển thị (RTP timestamp đã sắp xếp) nên luồng có B-frame vẫn ra đúng fps; khoảng giờ bắt
+  tính theo thứ tự frame đến.
+- `mp4.ffprobe`: codec, profile, level, kích thước; `nb_read_frames` là số frame giải mã được.
+- `notes`: giải thích các bất thường bằng lời (thiếu SPS/PPS, mất gói, không có IDR…).
+
+Lưu ý:
+
+- Raw H264 không mang thời gian nên MP4 chạy một fps cố định; nhịp thật của từng frame nằm trong `timing`.
+- Ghi trên `lo` (lab) thì mỗi gói bị ghi hai lần; công cụ bỏ gói trùng và báo ở `stream.seq.duplicate`.
+  `mock-video-rtp-sender` phát lại pcap như vậy cũng bỏ gói trùng; `--pcap-keep-duplicates` để phát y nguyên
+  (khi đó `--frames-dir` và số `frames` vẫn chỉ tính mỗi frame một lần; gateway bỏ bản sao ở jitter
+  buffer nên E2E FAIL ở `jitter_duplicate_dropped_total`). Gói chỉ có padding được phát lại như MF gửi;
+  `--frames-dir` không giải mã chúng.
+- Gói RTP chỉ có padding: gateway hiện bỏ chúng ở listener (`ingress_parse_errors_total`) nên jitter
+  buffer tính seq đó là mất (`jitter_lost_total`) và decoder thấy seq không liên tục. E2E với capture có gói
+  padding vì vậy FAIL dù sender phát đúng; sender bỏ gói padding cũng FAIL (`jitter_lost_total`). Pcap MF
+  hiện có (`data/video/input_video.pcap`) không có gói padding (`h264.padding_packets` = 0); nếu MF gửi
+  padding thì phải sửa gateway (việc riêng, chưa làm).
+- Gói bộ ghi pcap của gateway bỏ không có trong pcap nên hiện thành mất gói dù MF đã gửi đủ. Trước khi
+  kết luận MF mất gói, xem log gateway: cảnh báo `pcap: packets dropped` (kernel bỏ vì ring AF_PACKET
+  đầy, tối đa 10 s một dòng mỗi chiều) và trường `kernel_dropped`, `dropped` (hàng đợi ghi file đầy)
+  của `pcap: capture stopped`. Khác 0 thì tăng `pcap.ring_blocks` / `pcap.ring_block_size_kb`
+  hoặc `pcap.queue_size`. Bản trước sửa lỗi dùng ring 1 block (bỏ gói mỗi lần gateway đọc ring) và
+  sập khi dừng nên không có các log này: pcap ghi bằng bản đó có thể thiếu gói.
+- Bản ghi cuối của file đang ghi dở được đếm vào `capture.incomplete` (riêng với `capture.truncated`:
+  gói RTP, hoặc UDP bị cắt trước hết header RTP, bị cắt theo snaplen; frame khác bị cắt như SIP, TCP
+  không tính), các gói trước đó vẫn đọc được;
+  `mock-video-rtp-sender` chỉ cảnh báo. File rỗng hoặc chưa ghi xong header (gateway vừa tạo file) bị bỏ
+  qua và cũng đếm vào `capture.incomplete`. `.pcap.gz` đọc được như pcap. Bản ghi dài hơn snaplen ghi
+  trong header file (Python dpkt) vẫn đọc được, tới 262144 byte.
+- Cột `SPS/PPS` của `--list` và luồng H264 của `mock-video-rtp-sender --pcap-stream` chỉ tính payload type
+  động (96–127) có SPS (profile H.264 hợp lệ) và PPS: luồng audio/DTMF không bị đếm.
+- `--split-gap` đo khoảng lặng giữa hai gói liên tiếp của cùng flow: hai cuộc gọi cách nhau ít hơn thế gộp
+  thành một luồng (chỗ nối là `restarts` nếu dãy số bắt đầu lại); giảm `--split-gap` để tách.
+- `tcpdump -i any` bản mới ghi kiểu Linux SLL2, công cụ chưa đọc được: gói của nó được đếm vào
+  `capture.unknown_link` (`--list` in thêm dòng `skipped: … unsupported link type`); dùng file gateway ghi
+  hoặc `tcpdump -i <interface>`.
+- Địa chỉ IPv6 trong `--list` và `report.json` có ngoặc vuông: `[2001:db8::1]:5004`.
+- `--list --json` trên capture không có luồng RTP in `"streams": []`.
+- Cần bash ≥ 4.4, `ffmpeg`, `ffprobe`, `python3` và công cụ `pcap-video-extract`: trong mã nguồn (có
+  `go.mod`) script tự `go build` từ mã hiện tại (cần Go); không có `go.mod` thì dùng bản build sẵn (xem
+  **Chuẩn bị trên server** ở đầu mục); `--bin FILE` luôn được ưu tiên. Không tìm thấy binary thì script
+  báo lỗi kèm lệnh build; có mà chưa `chmod +x` thì báo, không lấy bản khác. Cách chọn công cụ có test
+  riêng, không cần Go/pcap/ffmpeg: `bash scripts/test-pcap-to-mp4-bin.sh`.
+- Server thiếu `ffmpeg`/`ffprobe`/`python3`: chạy thẳng
+  `./pcap-video-extract --stream N --out DIR ingress-*.pcap` để có `stream.h264` và `report.json`, rồi đóng
+  MP4 trên máy khác (hoặc chép pcap về máy lab).
+
 ## Môi trường Studio đã dùng để kiểm thử
 
 Môi trường Studio hiện tại không có GPU NVIDIA khả dụng. Kiểm thử LIVE_STREAM

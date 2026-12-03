@@ -287,15 +287,16 @@ type pcapWriter struct {
 
 ## 8. Khởi tạo AF_PACKET
 
-`New()` tạo **hai** TPacket socket — một cho ingress, một cho egress — rồi attach BPF filter vào mỗi socket:
+`New()` tạo **hai** TPacket socket — một cho ingress, một cho egress — rồi attach BPF filter vào mỗi socket
+và bỏ những gì ring đã nhận trước khi có filter (xem "Gói trước bộ lọc" dưới):
 
 ```go
 // ingress socket: BPF "udp dst portrange PortMin-PortMax"
 ingressTP, err := afpacket.NewTPacket(
     afpacket.OptInterface(cfg.Interface),
-    afpacket.OptFrameSize(65536),    // đủ cho max UDP frame (1 frame/packet)
-    afpacket.OptBlockSize(1<<23),    // 8 MiB ring buffer
-    afpacket.OptNumBlocks(1),        // 1 block × 8 MiB
+    afpacket.OptFrameSize(65536),               // đủ cho max UDP frame (1 frame/packet)
+    afpacket.OptBlockSize(cfg.ringBlockSize()), // pcap.ring_block_size_kb, mặc định 1 MiB
+    afpacket.OptNumBlocks(cfg.ringBlocks()),    // pcap.ring_blocks, mặc định 8 → ring 8 MiB
     afpacket.OptPollTimeout(100*time.Millisecond),
 )
 ingressTP.SetBPF(udpDstPortRangeBPF(cfg.PortMin, cfg.PortMax))
@@ -310,11 +311,54 @@ Giá trị các tham số và lý do chọn:
 | Tham số | Giá trị | Lý do |
 |---|---|---|
 | `FrameSize` | 65536 | Chứa được toàn bộ Ethernet frame lớn nhất (jumbo frame) |
-| `BlockSize` | 8 MiB (1<<23) | Ring buffer đủ lớn để absorb burst RTP mà không drop tại kernel |
-| `NumBlocks` | 1 | Một block duy nhất; `BlockSize` = tổng ring buffer |
+| `BlockSize` | 1 MiB (`pcap.ring_block_size_kb: 1024`) | Luỹ thừa của 2, 128 KiB..128 MiB (nên là bội của `FrameSize` 64 KiB); cả ring ≤ 256 MiB |
+| `NumBlocks` | 8 (`pcap.ring_blocks`) | Ring 8 MiB mỗi chiều. Cần ≥ 2 block, xem dưới |
 | `PollTimeout` | 100 ms | `ZeroCopyReadPacketData()` block tối đa 100ms khi không có packet; đủ nhanh để detect `stopCh` |
 
 `PollTimeout` phải đủ ngắn: nếu quá dài, `Stop()` phải chờ timeout mới thoát capture loop.
+
+**Vì sao nhiều block.** TPACKET_V3 giao **cả một block** cho user-space (khi block đầy hoặc sau block
+timeout 64 ms) và chỉ ghi tiếp khi có block trống. Bản đầu dùng 1 block × 8 MiB: mỗi lần capture loop
+đang đọc block đó, kernel không còn chỗ ghi và bỏ gói (`tp_drops`, `tp_freeze_q_cnt`). Đo trên `lo` với
+2 luồng video (1280x720 15 fps + 640x360 10 fps, 9 s): 1 × 8 MiB bỏ 12–16 gói, ring đóng băng ~73 lần,
+3/3 lần chạy; 8 × 1 MiB bỏ 0 gói, 3/3 lần. Lưu lượng liên tục ~10 gói/ms trong 2 s: 1 × 8 MiB thiếu
+304–348/20000 gói, 8 × 1 MiB thiếu 0 (`TestRecorderKeepsTrafficWithoutKernelDrops`). Tổng ring giữ
+nguyên 8 MiB mỗi chiều (16 MiB cho 2 socket). `Load` từ chối `ring_blocks: 1`, block không phải luỹ
+thừa của 2, block nhỏ hơn 128 KiB hoặc lớn hơn 128 MiB, hoặc ring trên 256 MiB mỗi chiều
+(`pcap.Config.ValidateRing`); khi `pcap.enabled: true` lỗi này làm gateway không khởi động, khác lỗi lúc mở
+socket (thiếu `CAP_NET_RAW`, interface không có) chỉ log `pcap: disabled` rồi chạy tiếp. Ring là bộ nhớ kernel, không tính vào giới hạn bộ nhớ của pod, và có 2
+ring (2 chiều): trần 256 MiB giữ tổng dưới 512 MiB. Kernel cấp mỗi block một vùng 2^n trang, nên block
+không phải luỹ thừa của 2 tốn gần gấp đôi: đo trên WSL, block 4160 KiB x 8 (khai báo 32,5 MiB) dùng
+64 MiB, 1088 KiB x 32 (34 MiB) dùng 57–64 MiB, còn 4096 KiB x 8 và 1024 KiB x 32 dùng đúng 32 MiB. TPACKET_V3 cắt frame dài hơn block trừ header:
+block 64 KiB cắt frame 65549 byte (datagram UDP lớn nhất trên `lo`) còn 65406, nên block nhỏ nhất là 2
+frame.
+
+**Gói trước bộ lọc.** Từ lúc tạo socket tới lúc attach BPF, kernel đưa vào ring mọi frame trên
+interface (ARP, SIP, cổng khác). Sau `SetBPF`, `openSocket` đọc bỏ ring tới khi một lần poll (100 ms)
+không có gì, tối đa 100 ms; gói trong dải cổng đến trong lúc đó cũng bị bỏ. Bản trước ghi các gói đó ra
+file: 5345 gói ngoài dải qua 20 lần mở khi `lo` đang bị gửi dồn (`TestRecorderWritesOnlyFilteredPackets`).
+
+**Lỗi khi đọc.** Interface down (rồi up) hoặc bị xoá để lại lỗi trên socket AF_PACKET (`ENETDOWN`);
+afpacket không cho xoá lỗi đó nên mọi lần poll sau đều báo `POLLERR` (`afpacket.ErrPoll`), và socket gắn
+với interface đã xoá (tạo lại có ifindex mới) không bao giờ nhận gói nữa. Khi gặp `POLLERR`, capture loop
+cảnh báo (`pcap: capture socket error, reopening`), đọc bộ đếm kernel lần cuối và đóng socket, rồi cứ
+100 ms kiểm tra interface: chưa có hoặc đang down thì cảnh báo một lần mỗi nguyên nhân
+(`pcap: cannot reopen capture socket yet`); có và đang up thì mở socket mới cùng filter (bỏ gói trước
+bộ lọc như trên), log Info `pcap: capture socket reopened` và đọc tiếp; bộ đếm kernel của socket mới tính
+từ 0. Gói trong block chưa giao của ring cũ và gói đến tới khi socket mới sẵn sàng không được ghi. Bản
+đầu thoát vòng đọc im lặng (không ghi gì nữa sau một lần down/up); bản R1 đọc tiếp socket lỗi nhưng nghỉ
+100 ms trước mỗi lần poll, nên ring nhỏ tràn suốt đời tiến trình (2 x 128 KiB ở ~28 Mbps mất 2770/6000
+gói, `TestRecorderReopensSocketAfterLinkFlap`) và không bao giờ nhận lại khi interface bị tạo lại
+(`TestRecorderReopensSocketOnRecreatedInterface`). Lỗi đọc khác (không gặp trên Linux; EINTR afpacket tự
+thử lại) dừng chiều đó kèm cảnh báo `pcap: capture read failed, stopping this direction`.
+
+**Thứ tự dừng.** Capture loop đọc thẳng vùng nhớ mmap của ring (`ZeroCopyReadPacketData`), còn
+`TPacket.Close()` munmap ring mà không chờ vòng đọc. Vì vậy từ `Start()` mỗi capture loop sở hữu socket
+của mình (kể cả socket mở lại) và tự đóng nó khi thoát, sau khi đọc bộ đếm kernel lần cuối. `Stop()`:
+đóng `stopCh` → chờ 2 capture loop thoát (≤ 1 `PollTimeout`) → chờ writer ghi hết hàng đợi; recorder
+chưa `Start()` thì `Stop()` tự đóng 2 socket. Gọi `Stop()` lần nữa không làm gì (`sync.Once`). Bản đầu
+đóng socket trước khi chờ nên gateway bật pcap sập khi dừng (`unexpected fault address`, 5/5 lần trên
+`lo`); gọi `Stop()` hai lần từng panic (`close of closed channel`).
 
 ---
 
@@ -530,6 +574,9 @@ pcap:
   output_dir: /var/log/media-ai-gateway/pcap
   queue_size: 8192        # bounded queue per direction (ingress/egress); packet bị drop khi đầy
   snaplen: 65535          # max bytes ghi per packet; 65535 = toàn bộ packet
+  ring_block_size_kb: 1024  # ring AF_PACKET mỗi chiều = ring_blocks x block; bội của 64, 128..131072, cả ring ≤ 256 MiB; 0 = 1024
+  ring_blocks: 8            # 2..1024; 0 = 8. 1 block làm kernel bỏ gói (xem §8)
+                            # ring sai khi enabled: true → gateway không khởi động (config.Load báo pcap.ring_…)
   rotate:
     max_size_mb: 100      # rotate khi file vượt kích thước này; 0 = không rotate
     max_files: 10         # giữ tối đa N file per direction; 0 = không xóa file cũ
@@ -672,6 +719,29 @@ bytes=...
 dropped=...
 ```
 
+Log thực tế của gateway:
+
+```text
+pcap: capture started   interface, port_min, port_max, output_dir, ring_block_size_kb, ring_blocks
+pcap: packets dropped   (warn) direction, kernel_dropped (từ lần đọc trước), kernel_dropped_total,
+                        ring_freezes_total, ring_block_size_kb, ring_blocks
+pcap: capture socket error, reopening
+                        (warn) direction, interface: interface down/up hoặc bị xoá (§8 "Lỗi khi đọc")
+pcap: cannot reopen capture socket yet
+                        (warn, một lần mỗi nguyên nhân) direction, error: interface chưa có hoặc đang down
+pcap: capture socket reopened
+                        (info) direction: đã mở socket mới, ghi tiếp
+pcap: capture read failed, stopping this direction
+                        (warn) direction, error: chiều đó ngừng ghi
+pcap: capture stopped   packets, bytes, dropped (hàng đợi ghi file đầy), write_errors,
+                        kernel_dropped (ring AF_PACKET đầy, cả 2 chiều), ring_freezes
+```
+
+Mỗi capture loop đọc `PACKET_STATISTICS` của socket mình 10 s một lần và khi thoát, nên
+`pcap: packets dropped` xuất hiện tối đa 10 s một dòng mỗi chiều, chỉ khi kernel vừa bỏ gói.
+Gói bộ ghi bỏ không có trong file pcap: đừng coi là mất gói từ MF khi `kernel_dropped` hoặc
+`dropped` khác 0.
+
 Log per-packet sẽ gây overhead rất lớn.
 
 ---
@@ -764,6 +834,9 @@ hostNetwork: true
 ```
 
 Cần đánh giá kỹ yêu cầu bảo mật trước khi bật trong production.
+
+Ring AF_PACKET (2 chiều x `ring_blocks` x `ring_block_size_kb`, mặc định 16 MiB) là bộ nhớ kernel, không
+tính vào `resources.limits.memory` của pod: khi tăng ring cần chắc nút còn đủ RAM (tối đa 2 x 256 MiB).
 
 ---
 
@@ -1017,7 +1090,8 @@ func New(cfg Config) (*Recorder, error)
 // ingress writer, egress writer. Non-blocking.
 func (r *Recorder) Start()
 
-// Stop dừng tất cả goroutine và chờ chúng kết thúc.
+// Stop đóng stopCh, chờ 2 capture loop thoát (mỗi loop tự đóng socket của mình, xem §8 "Thứ tự
+// dừng"), chờ writer ghi hết hàng đợi, rồi log "pcap: capture stopped". Gọi lần nữa không làm gì.
 func (r *Recorder) Stop()
 
 // Stats trả về snapshot counters tại thời điểm gọi.
@@ -1034,6 +1108,8 @@ type Config struct {
     PortMax   uint16    // lấy từ rtp.port_end qua ToPCAPConfig()
     QueueSize int       // bounded queue per direction; 0 → default 8192
     SnapLen   uint32    // max bytes per packet; 0 → default 65535
+    RingBlockSizeKB int // ring block (KiB, luỹ thừa của 2 trong 128..131072); 0 → 1024
+    RingBlocks      int // số block mỗi chiều (2..1024); 0 → 8
     Rotate    RotateConfig
 }
 ```
@@ -1046,6 +1122,8 @@ type Stats struct {
     Bytes     uint64 // tổng bytes payload đã ghi (không tính PCAP overhead)
     Dropped   uint64 // packet bị drop do queue đầy
     WriteErrs uint64 // lỗi ghi file PCAP
+    KernelDropped uint64 // packet kernel bỏ vì ring AF_PACKET đầy (PACKET_STATISTICS, 2 chiều)
+    RingFreezes   uint64 // số lần kernel không còn block trống (TPACKET_V3)
 }
 ```
 

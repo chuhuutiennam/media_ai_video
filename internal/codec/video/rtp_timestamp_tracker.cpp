@@ -2,28 +2,34 @@
 
 static constexpr uint64_t kRtpClockHz = 90000;
 static constexpr uint32_t kHalfRange  = 0x80000000u;
+static constexpr int64_t  kWrap       = int64_t{1} << 32;
 
 uint64_t RtpTimestampTracker::Extend(uint32_t rtp_ts) {
     if (!initialized_) {
         initialized_   = true;
-        last_ts_       = rtp_ts;
+        highest_extended_ = rtp_ts;
         base_extended_ = static_cast<uint64_t>(rtp_ts);
         base_set_      = true;
         return static_cast<uint64_t>(rtp_ts);
     }
 
-    // Detect 32-bit wrap-around: new value is much smaller than last
-    if (rtp_ts < last_ts_ && (last_ts_ - rtp_ts) > kHalfRange) {
-        wrap_count_++;
+    // Decode order is not presentation order: a B-frame can belong to the
+    // preceding wrap even after a P-frame advanced into the next one. Unwrap
+    // to the closest timestamp using a signed modular delta. As with RTP
+    // sequence comparisons, samples must be less than half a cycle apart.
+    const uint32_t wrapped_delta = rtp_ts - static_cast<uint32_t>(highest_extended_);
+    const int64_t delta = wrapped_delta < kHalfRange
+        ? static_cast<int64_t>(wrapped_delta)
+        : static_cast<int64_t>(wrapped_delta) - kWrap;
+    if (delta < 0) {
+        const uint64_t backward = static_cast<uint64_t>(-delta);
+        // A sample before the unsigned origin cannot be represented in the
+        // preceding cycle. Preserve its wire value without advancing the clock.
+        if (backward > highest_extended_) return static_cast<uint64_t>(rtp_ts);
+        return highest_extended_ - backward;
     }
-    last_ts_ = rtp_ts;
-
-    uint64_t extended = (wrap_count_ << 32) | static_cast<uint64_t>(rtp_ts);
-    if (!base_set_) {
-        base_extended_ = extended;
-        base_set_      = true;
-    }
-    return extended;
+    highest_extended_ += static_cast<uint64_t>(delta);
+    return highest_extended_;
 }
 
 int64_t RtpTimestampTracker::ToMilliseconds(uint64_t extended_ts) const {
@@ -36,8 +42,7 @@ int64_t RtpTimestampTracker::ToMilliseconds(uint64_t extended_ts) const {
 
 void RtpTimestampTracker::Reset() {
     initialized_   = false;
-    last_ts_       = 0;
-    wrap_count_    = 0;
+    highest_extended_ = 0;
     base_extended_ = 0;
     base_set_      = false;
 }

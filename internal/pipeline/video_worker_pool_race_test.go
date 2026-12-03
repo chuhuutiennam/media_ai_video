@@ -25,7 +25,7 @@ func TestVideoWorkerPool_ConcurrentSubmitAndUnregister(t *testing.T) {
 		// RegisterSession dùng decoder giả (không cần ffmpeg/H264 thật —
 		// chỉ cần chứng minh không use-after-free ở TẦNG Go, không quan tâm
 		// decode có ra frame hay không trong test race này).
-		if err := wp.RegisterSession(ctx, VideoSessionConfig{SessionID: sessionID}, frameOut); err != nil {
+		if err := wp.RegisterSession(ctx, VideoSessionConfig{SessionID: sessionID, Generation: uint64(i + 1)}, frameOut); err != nil {
 			t.Fatalf("round %d: RegisterSession: %v", i, err)
 		}
 
@@ -37,8 +37,9 @@ func TestVideoWorkerPool_ConcurrentSubmitAndUnregister(t *testing.T) {
 			defer wg.Done()
 			for j := 0; j < 20; j++ {
 				_ = wp.Submit(ctx, VideoJob{
-					SessionID: sessionID,
-					Packet:    MediaPacket{SessionID: sessionID, Sequence: uint16(j), Payload: []byte{0x67, 0x00}}, // NAL giả tối thiểu, không cần hợp lệ H264 thật cho test race này
+					SessionID:  sessionID,
+					Generation: uint64(i + 1),
+					Packet:     MediaPacket{SessionID: sessionID, Sequence: uint16(j), Payload: []byte{0x67, 0x00}}, // NAL giả tối thiểu, không cần hợp lệ H264 thật cho test race này
 				})
 			}
 		}()

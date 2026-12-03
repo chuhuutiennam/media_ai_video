@@ -1,0 +1,19 @@
+{
+    "programs": [
+
+    ],
+    "stream_groups": [
+
+    ],
+    "streams": [
+        {
+            "codec_name": "h264",
+            "profile": "Baseline",
+            "width": 480,
+            "height": 640,
+            "pix_fmt": "yuv420p",
+            "level": 22,
+            "nb_read_frames": "285"
+        }
+    ]
+}

@@ -25,6 +25,7 @@ type VideoSessionConfig struct {
 	JPEGQuality int
 
 	SessionID           string
+	Generation          uint64 // session instance that owns this decoder
 	StreamID            string
 	EffectType          string // "bg_blur" | "bg_replace" | "bg_remove"
 	Gesture             *GestureOutputConfig

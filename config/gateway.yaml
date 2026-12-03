@@ -134,6 +134,9 @@ pcap:
   output_dir: /var/log/media-ai-gateway/pcap
   queue_size: 8192
   snaplen: 65535
+  ring_block_size_kb: 1024  # ring AF_PACKET mỗi chiều = ring_blocks x block; luỹ thừa của 2 trong 128..131072, cả ring ≤ 256 MiB
+  ring_blocks: 8            # >= 2: ring 1 block làm kernel bỏ gói mỗi lần gateway đọc block đó
+                            # ring sai khi enabled: true → gateway không khởi động (config.Load báo pcap.ring_…)
   rotate:
     max_size_mb: 100
     max_files: 10

@@ -47,3 +47,5 @@ __pycache__/
 .ruff_cache/
 .mypy_cache/
 
+# graphify: đồ thị code sinh ra (graphify extract / update)
+/graphify-out/

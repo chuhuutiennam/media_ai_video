@@ -2,6 +2,7 @@ package pipeline
 
 import (
 	"context"
+	"fmt"
 	"hash/fnv"
 	"sync"
 	"sync/atomic"
@@ -22,7 +23,7 @@ func DefaultVideoWorkerPoolConfig() VideoWorkerPoolConfig {
 // VideoStats giữ thống kê của VideoWorkerPool.
 type VideoStats struct {
 	Submitted     uint64
-	Dropped       uint64 // job bị drop (queue đầy)
+	Dropped       uint64 // queue full, cancelled submission, or stale/missing session
 	Processed     uint64
 	Frames        uint64 // JPEG frames enqueued for AI (before queue eviction)
 	FramesDropped uint64
@@ -86,6 +87,9 @@ func (wp *VideoWorkerPool) shardFor(sessionID string) int {
 // RegisterSession tạo decode pipeline cho session. frameOut nhận VideoFrame
 // đã JPEG-sample, sẵn sàng gửi AI. Trả về ErrSessionExists nếu đã đăng ký.
 func (wp *VideoWorkerPool) RegisterSession(ctx context.Context, cfg VideoSessionConfig, frameOut chan VideoFrame) error {
+	if cfg.Generation == 0 {
+		return fmt.Errorf("pipeline: video: session generation must be nonzero")
+	}
 	sp, err := newSessionVideoPipeline(ctx, cfg, frameOut)
 	if err != nil {
 		return err
@@ -121,6 +125,10 @@ func (wp *VideoWorkerPool) UnregisterSession(sessionID string) bool {
 // Submit đẩy VideoJob vào đúng shard của session (non-blocking). Trả về ErrQueueFull nếu shard đó đầy.
 func (wp *VideoWorkerPool) Submit(ctx context.Context, job VideoJob) error {
 	wp.submitted.Add(1)
+	if err := ctx.Err(); err != nil {
+		wp.dropped.Add(1)
+		return err
+	}
 	shard := wp.shards[wp.shardFor(job.SessionID)]
 	select {
 	case shard <- job:
@@ -156,7 +164,8 @@ func (wp *VideoWorkerPool) worker(ctx context.Context, shard chan VideoJob) {
 			wp.mu.RLock()
 			sp, ok := wp.pipelines[job.SessionID]
 			wp.mu.RUnlock()
-			if !ok {
+			if !ok || sp.cfg.Generation != job.Generation {
+				wp.dropped.Add(1)
 				continue
 			}
 			// One shard owns each session. Accumulate deltas so counters survive

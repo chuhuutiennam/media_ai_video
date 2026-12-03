@@ -1,0 +1,83 @@
+{
+  "inputs": [
+    "ingress-20261203-152510-0001.pcap"
+  ],
+  "split_gap_sec": 2,
+  "capture": {
+    "streams": 6,
+    "truncated": 0,
+    "fragments": 0,
+    "incomplete": 0,
+    "unknown_link": 0
+  },
+  "stream": {
+    "index": 5,
+    "source": "10.52.198.82:10042",
+    "destination": "10.67.53.90:20008",
+    "ssrc": 1063218316,
+    "payload_type": 96,
+    "duration_sec": 19.089647,
+    "packets": 1192,
+    "frames": 0,
+    "start": "2026-12-03T09:29:37.408255Z",
+    "end": "2026-12-03T09:29:56.497902Z",
+    "sps": true,
+    "pps": true,
+    "seq": {
+      "first": 2762,
+      "last": 3953,
+      "lost": 0,
+      "duplicate": 0,
+      "reordered": 0,
+      "restarts": 0
+    },
+    "time_backwards": 0
+  },
+  "h264": {
+    "frames": 1,
+    "broken_frames": 1,
+    "dropped_nals": 1,
+    "unsupported_packets": 0,
+    "missing_marker": 0,
+    "idr_frames": 1,
+    "sps": 6,
+    "pps": 6,
+    "duplicates_skipped": 0,
+    "padding_packets": 0,
+    "repeated_timestamps": 0,
+    "missing_first_slice": 0
+  },
+  "timing": {
+    "fps": 0,
+    "interval_median_ms": 0,
+    "interval_max_ms": 0,
+    "capture_interval_max_ms": 0,
+    "gap_count": 0,
+    "gaps": [],
+    "first_idr_frame": 0,
+    "max_frames_between_idr": 1
+  },
+  "broken_frame_list": [
+    0
+  ],
+  "lost_seq_list": [],
+  "output_h264": "/u01/rtpgw/20008/stream.h264",
+  "notes": [
+    "1 frame hỏng (thiếu gói hoặc gói không hỗ trợ), xem broken_frame_list."
+  ],
+  "mp4": {
+    "file": "/u01/rtpgw/20008/output.mp4",
+    "fps_used": 15.0,
+    "ffprobe": {
+      "codec_name": "h264",
+      "profile": "Baseline",
+      "width": 480,
+      "height": 640,
+      "pix_fmt": "yuv420p",
+      "level": 22,
+      "nb_read_frames": "285"
+    },
+    "decode_error_lines": 2,
+    "decode_errors_log": "/u01/rtpgw/20008/decode-errors.log"
+  }
+}

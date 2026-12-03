@@ -17,6 +17,10 @@ var (
 	ErrNotFound    = errors.New("session: not found")
 )
 
+// Never reuse a generation while queued work from another manager or session
+// can still exist in this process. Zero is reserved for uninitialized sessions.
+var nextGeneration atomic.Uint64
+
 // ManagerConfig giữ cấu hình cho Manager.
 type ManagerConfig struct {
 	MaxSessions     int
@@ -131,6 +135,7 @@ func (m *Manager) Create(cfg SessionConfig) (*Session, error) {
 
 	s := &Session{
 		ID:               cfg.ID,
+		Generation:       nextGeneration.Add(1),
 		SourceType:       cfg.SourceType,
 		SSRC:             cfg.SSRC,
 		PayloadType:      cfg.PayloadType,

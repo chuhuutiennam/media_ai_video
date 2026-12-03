@@ -41,7 +41,7 @@ func TestVideoWorkerPool_PacketLossMetrics(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	pool := NewVideoWorkerPool(VideoWorkerPoolConfig{Workers: 1, QueueSize: 8})
-	if err := pool.RegisterSession(ctx, VideoSessionConfig{SessionID: "loss"}, make(chan VideoFrame, 1)); err != nil {
+	if err := pool.RegisterSession(ctx, VideoSessionConfig{SessionID: "loss", Generation: 1}, make(chan VideoFrame, 1)); err != nil {
 		t.Fatal(err)
 	}
 	defer pool.UnregisterSession("loss")
@@ -51,7 +51,7 @@ func TestVideoWorkerPool_PacketLossMetrics(t *testing.T) {
 	idr, slice := []byte{0x65, 0x88, 0x84, 0x00}, []byte{0x41, 0x9a, 0x00, 0x00}
 	submitAndWait := func(n uint64, seq uint16, ts uint32, payload []byte, atMs int64) VideoStats {
 		t.Helper()
-		if err := pool.Submit(ctx, VideoJob{SessionID: "loss", Packet: MediaPacket{
+		if err := pool.Submit(ctx, VideoJob{SessionID: "loss", Generation: 1, Packet: MediaPacket{
 			Sequence: seq, Timestamp: ts, Marker: true, Payload: payload, ReceivedAtMs: atMs,
 		}}); err != nil {
 			t.Fatal(err)
