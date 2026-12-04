@@ -54,6 +54,10 @@ type RecognitionResult struct {
 
 	GestureResult *GestureFrameResult `json:"gesture_result,omitempty"`
 	AIService     string              `json:"ai_service,omitempty"`
+
+	// LogTrace: kết quả được chọn mẫu theo log.video_results.every_n khi nhận từ AI; bộ gửi callback
+	// log Debug bản tin HTTP/2 của đúng kết quả này. Chỉ dùng nội bộ, không gửi MF.
+	LogTrace bool `json:"-"`
 }
 
 // IsVideoMask trả về true nếu result mang theo video mask (thay vì transcript).

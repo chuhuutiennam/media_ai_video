@@ -18,9 +18,18 @@ import (
 type VideoSessionConfig struct {
 	// Giới hạn an toàn cho decoder: decoder mới tự suy ra độ phân giải thật từ SPS trong stream.
 	MaxWidth, MaxHeight int
+	// DisableFrameBoundaryInference: decoder chỉ đóng frame theo marker / RTP timestamp đổi (RFC 6184).
+	// Mặc định còn đóng frame khi slice đầu frame sau tới (nguồn không bật marker như MF).
+	DisableFrameBoundaryInference bool
+	// DisableArrivalTimestamps: timestamp_ms của frame (lấy mẫu InferFPS / gesture FPS, gửi AI) luôn theo
+	// RTP timestamp. Mặc định: RTP timestamp không tăng (MF gửi luôn 0) thì theo giờ nhận gói.
+	DisableArrivalTimestamps bool
 
 	InferWidth, InferHeight int
 	InferFPS                float64 // FPS sample cho leg AI; <=0 → dùng default 5
+	// SampleBurst: lấy mẫu InferFPS / gesture FPS theo tốc độ trung bình, bù tối đa SampleBurst frame khi
+	// nguồn gửi dồn (xem frameSampler); 1 = không bù. <=0 → 2.
+	SampleBurst int
 
 	JPEGQuality int
 
@@ -54,13 +63,18 @@ type sessionVideoPipeline struct {
 	frameOut chan VideoFrame
 	ctx      context.Context
 
-	aiFrameSeq        atomic.Int64
-	aiInterval        time.Duration
-	decodedSeq        int64
-	lastMediaSample   int64
-	hasMediaSample    bool
-	lastGestureSample int64
-	hasGestureSample  bool
+	aiFrameSeq     atomic.Int64
+	decodedSeq     int64
+	mediaSampler   frameSampler // segmentation / nguồn AI Engine (InferFPS)
+	gestureSampler frameSampler // cfg.Gesture.FPS
+
+	// Đồng hồ media (protected by mu), xem mediaTimestamp.
+	arrivalClock    bool  // đã chuyển hẳn sang giờ nhận gói
+	hasMediaClock   bool  // đã có frame đầu
+	arrivalOffsetMs int64 // timestamp_ms − giờ nhận gói, chốt lúc chuyển sang giờ nhận gói
+	lastAtMs        int64 // giờ nhận gói của frame trước
+	lastRTPMs       int64 // TimestampMs theo RTP của frame trước
+	lastMediaMs     int64 // timestamp_ms đã dùng cho frame trước
 
 	packetsIn     atomic.Uint64
 	framesOut     atomic.Uint64
@@ -71,6 +85,10 @@ type sessionVideoPipeline struct {
 	// Frame decoder bỏ vì vượt video.max_width/max_height (không tính vào decodeErrs).
 	oversizeFrames atomic.Uint64
 	nativeOversize uint64 // counter native đã cộng; protected by mu
+
+	// Frame decoder đóng theo slice header vì nguồn không bật marker (counter native, protected by mu).
+	inferredBoundaries atomic.Uint64
+	nativeInferred     uint64
 
 	// Mất gói / chờ IDR: counter cộng dồn (worker pool lấy delta) và đợt chờ hiện tại.
 	packetGaps       atomic.Uint64
@@ -99,8 +117,9 @@ func newSessionVideoPipeline(ctx context.Context, cfg VideoSessionConfig, frameO
 	}
 
 	dec, err := video.NewDecoder(video.Config{
-		MaxWidth:  cfg.MaxWidth,
-		MaxHeight: cfg.MaxHeight,
+		MaxWidth:                   cfg.MaxWidth,
+		MaxHeight:                  cfg.MaxHeight,
+		DisableAUBoundaryInference: cfg.DisableFrameBoundaryInference,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("pipeline: video: %w", err)
@@ -112,11 +131,14 @@ func newSessionVideoPipeline(ctx context.Context, cfg VideoSessionConfig, frameO
 	}
 
 	sp := &sessionVideoPipeline{
-		cfg:        cfg,
-		decoder:    dec,
-		frameOut:   frameOut,
-		ctx:        ctx,
-		aiInterval: time.Duration(float64(time.Second) / fps),
+		cfg:          cfg,
+		decoder:      dec,
+		frameOut:     frameOut,
+		ctx:          ctx,
+		mediaSampler: newFrameSampler(fps, cfg.SampleBurst),
+	}
+	if g := cfg.Gesture; g != nil {
+		sp.gestureSampler = newFrameSampler(float64(g.FPS), cfg.SampleBurst)
 	}
 	return sp, nil
 }
@@ -130,6 +152,10 @@ func (sp *sessionVideoPipeline) push(pkt MediaPacket) {
 	if sp.closed {
 		return // session đã đóng (race với UnregisterSession) — no-op, không đụng decoder đã Close()
 	}
+	atMs := pkt.ReceivedAtMs // giờ nhận gói tại listener
+	if atMs <= 0 {
+		atMs = time.Now().UnixMilli()
+	}
 	defer func() {
 		// libavcodec may reject an AU while PushRTP itself returns StatusOK.
 		// Include those errors rather than only checking the Go error return.
@@ -137,12 +163,9 @@ func (sp *sessionVideoPipeline) push(pkt MediaPacket) {
 		total := st.DecodeErrors + st.ConversionErrors
 		sp.decodeErrs.Add(total - sp.nativeErrors)
 		sp.nativeErrors = total
-		atMs := pkt.ReceivedAtMs
-		if atMs <= 0 {
-			atMs = time.Now().UnixMilli()
-		}
 		sp.trackLoss(st, atMs)
 		sp.trackOversize(st)
+		sp.trackInferredBoundaries(st)
 	}()
 
 	sp.packetsIn.Add(1)
@@ -162,7 +185,7 @@ func (sp *sessionVideoPipeline) push(pkt MediaPacket) {
 		if !ok {
 			return
 		}
-		sp.handleDecodedFrame(frame)
+		sp.handleDecodedFrame(frame, atMs)
 	}
 }
 
@@ -207,6 +230,42 @@ func (sp *sessionVideoPipeline) trackOversize(st video.Stats) {
 	sp.nativeOversize = st.OversizeFrames
 }
 
+// trackInferredBoundaries cộng số frame decoder phải đóng theo slice header (nguồn không bật marker,
+// RTP timestamp không đổi). Log Info một lần mỗi session: lỗi này trước đây im lặng (0 frame). Gọi dưới sp.mu.
+func (sp *sessionVideoPipeline) trackInferredBoundaries(st video.Stats) {
+	if st.InferredAUBoundaries <= sp.nativeInferred {
+		return
+	}
+	if sp.nativeInferred == 0 {
+		zap.L().Info("pipeline: video: nguồn RTP không bật marker cuối frame, decoder tự đóng frame theo slice header",
+			zap.String("session_id", sp.cfg.SessionID))
+	}
+	sp.inferredBoundaries.Add(st.InferredAUBoundaries - sp.nativeInferred)
+	sp.nativeInferred = st.InferredAUBoundaries
+}
+
+// mediaTimestamp trả timestamp_ms của frame cho lấy mẫu và gửi AI: bình thường theo RTP timestamp
+// (frame.TimestampMs). Khi timestamp theo RTP của frame không tăng so với frame trước (nguồn giữ nguyên
+// RTP timestamp, MF gửi luôn 0), session chuyển hẳn sang giờ nhận gói atMs, nối tiếp frame trước (mốc chốt
+// lúc chuyển: timeline RTP trước đó có thể lệch giờ thực bao nhiêu cũng được), và giữ tăng ít nhất 1 ms mỗi
+// frame: MF gửi dồn nhiều frame trong cùng ms, còn AI (MediaPipe) đòi timestamp tăng.
+// atMs là giờ nhận gói làm decoder ra frame; khi decoder tự đóng frame (không marker) đó là gói đầu của
+// frame sau, nên khoảng cách giữa các frame vẫn đúng. Gọi dưới sp.mu.
+func (sp *sessionVideoPipeline) mediaTimestamp(frame *video.Frame, atMs int64) int64 {
+	if sp.hasMediaClock && !sp.arrivalClock && !sp.cfg.DisableArrivalTimestamps && frame.TimestampMs <= sp.lastRTPMs {
+		sp.arrivalClock, sp.arrivalOffsetMs = true, sp.lastMediaMs-sp.lastAtMs
+		zap.L().Info("pipeline: video: RTP timestamp không tăng, timestamp_ms lấy theo giờ nhận gói",
+			zap.String("session_id", sp.cfg.SessionID), zap.Uint32("rtp_timestamp", frame.RTPTimestamp))
+	}
+	sp.hasMediaClock, sp.lastRTPMs, sp.lastAtMs = true, frame.TimestampMs, atMs
+	ts := frame.TimestampMs
+	if sp.arrivalClock {
+		ts = max(atMs+sp.arrivalOffsetMs, sp.lastMediaMs+1)
+	}
+	sp.lastMediaMs = ts
+	return ts
+}
+
 func (sp *sessionVideoPipeline) endWait(atMs int64) {
 	waited := max(int64(0), atMs-sp.waitStartMs)
 	sp.waitMs.Add(uint64(waited))
@@ -219,8 +278,10 @@ func (sp *sessionVideoPipeline) endWait(atMs int64) {
 
 // handleDecodedFrame samples each task after decoding and prepares JPEG buffers,
 // rồi emit vào frameOut (non-blocking — drop frame cũ nhất và giữ frame mới nhất nếu AI leg queue đầy).
-func (sp *sessionVideoPipeline) handleDecodedFrame(frame *video.Frame) {
+// atMs: giờ nhận gói vừa làm decoder ra frame này (xem mediaTimestamp).
+func (sp *sessionVideoPipeline) handleDecodedFrame(frame *video.Frame, atMs int64) {
 	sp.decodedSeq++
+	frame.TimestampMs = sp.mediaTimestamp(frame, atMs)
 	if frame.PixelFormat != video.PixelFormatYUV420P {
 		sp.decodeErrs.Add(1)
 		zap.L().Warn("pipeline: video: pixel format không hỗ trợ, bỏ frame",
@@ -229,9 +290,7 @@ func (sp *sessionVideoPipeline) handleDecodedFrame(frame *video.Frame) {
 	}
 
 	if sp.cfg.SourceMaxDimension > 0 {
-		// Media timestamps have millisecond precision: a 15 FPS period can be
-		// 66 ms, so comparing against 66.666 ms would accidentally halve FPS.
-		if sp.hasMediaSample && frame.TimestampMs-sp.lastMediaSample < max(int64(1), sp.aiInterval.Milliseconds()) {
+		if !sp.mediaSampler.due(frame.TimestampMs) {
 			return
 		}
 		w, h := frame.Width, frame.Height
@@ -243,7 +302,7 @@ func (sp *sessionVideoPipeline) handleDecodedFrame(frame *video.Frame) {
 			sp.decodeErrs.Add(1)
 			return
 		}
-		sp.hasMediaSample, sp.lastMediaSample = true, frame.TimestampMs
+		sp.mediaSampler.take()
 		sp.enqueueFrame(VideoFrame{SessionID: sp.cfg.SessionID, StreamID: sp.cfg.StreamID,
 			FrameID: sp.decodedSeq, RTPTimestamp: frame.RTPTimestamp, ExtendedRTPTimestamp: frame.ExtendedRTPTimestamp,
 			TimestampMs: frame.TimestampMs, OriginalWidth: int32(frame.Width), OriginalHeight: int32(frame.Height),
@@ -251,7 +310,7 @@ func (sp *sessionVideoPipeline) handleDecodedFrame(frame *video.Frame) {
 		return
 	}
 	// Sample gesture before the segmentation early return: consumers never split a channel.
-	if g := sp.cfg.Gesture; g != nil && (!sp.hasGestureSample || frame.TimestampMs-sp.lastGestureSample >= int64(1000/g.FPS)) {
+	if g := sp.cfg.Gesture; g != nil && sp.gestureSampler.due(frame.TimestampMs) {
 		w, h := frame.Width, frame.Height
 		if longest := max(w, h); longest > g.MaxDimension {
 			w, h = max(1, w*g.MaxDimension/longest), max(1, h*g.MaxDimension/longest)
@@ -260,7 +319,7 @@ func (sp *sessionVideoPipeline) handleDecodedFrame(frame *video.Frame) {
 		if err != nil {
 			sp.decodeErrs.Add(1)
 		} else {
-			sp.lastGestureSample, sp.hasGestureSample = frame.TimestampMs, true
+			sp.gestureSampler.take()
 			out := VideoFrame{SessionID: sp.cfg.SessionID, StreamID: g.StreamID, FrameID: sp.decodedSeq,
 				RTPTimestamp: frame.RTPTimestamp, ExtendedRTPTimestamp: frame.ExtendedRTPTimestamp, TimestampMs: frame.TimestampMs,
 				OriginalWidth: int32(frame.Width), OriginalHeight: int32(frame.Height), JPEG: pixels, Width: w, Height: h}
@@ -270,7 +329,7 @@ func (sp *sessionVideoPipeline) handleDecodedFrame(frame *video.Frame) {
 	if sp.cfg.DisableSegmentation {
 		return
 	}
-	if sp.hasMediaSample && time.Duration(frame.TimestampMs-sp.lastMediaSample)*time.Millisecond < sp.aiInterval {
+	if !sp.mediaSampler.due(frame.TimestampMs) {
 		return
 	}
 	w, h := sp.cfg.InferWidth, sp.cfg.InferHeight
@@ -283,7 +342,7 @@ func (sp *sessionVideoPipeline) handleDecodedFrame(frame *video.Frame) {
 		zap.L().Warn("pipeline: video: jpeg encode failed", zap.String("session_id", sp.cfg.SessionID), zap.Error(err))
 		return
 	}
-	sp.lastMediaSample, sp.hasMediaSample = frame.TimestampMs, true
+	sp.mediaSampler.take()
 
 	out := VideoFrame{
 		SessionID:            sp.cfg.SessionID,

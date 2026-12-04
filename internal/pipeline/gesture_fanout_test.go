@@ -5,18 +5,17 @@ import (
 	"image/jpeg"
 	"media-ai-gateway/internal/codec/video"
 	"testing"
-	"time"
 )
 
 func TestGestureFanoutSamplesMediaTimeAndIsolatesQueues(t *testing.T) {
 	mask, gesture := make(chan VideoFrame, 1), make(chan VideoFrame, 8)
 	sp := &sessionVideoPipeline{cfg: VideoSessionConfig{InferWidth: 8, InferHeight: 4, JPEGQuality: 80, Gesture: &GestureOutputConfig{FPS: 10, MaxDimension: 4, StreamID: "call:tcore:video", Output: gesture}},
-		frameOut: mask, aiInterval: 200 * time.Millisecond}
+		frameOut: mask, mediaSampler: newFrameSampler(5, 2), gestureSampler: newFrameSampler(10, 2)}
 	f := &video.Frame{Width: 8, Height: 4, PixelFormat: video.PixelFormatYUV420P, StrideY: 8, StrideCb: 4, StrideCr: 4, Y: make([]byte, 32), Cb: make([]byte, 8), Cr: make([]byte, 8)}
 	for i := range 5 {
 		f.TimestampMs = int64(i * 100)
 		f.RTPTimestamp = uint32(i * 9000)
-		sp.handleDecodedFrame(f)
+		sp.handleDecodedFrame(f, 0)
 	}
 	if len(gesture) != 5 || len(mask) != 1 {
 		t.Fatalf("queues competed or sampled CPU time: gesture=%d mask=%d", len(gesture), len(mask))
@@ -46,14 +45,17 @@ func TestGestureFanoutSamplesMediaTimeAndIsolatesQueues(t *testing.T) {
 func TestGestureOnlySkipsSegmentationPreprocessing(t *testing.T) {
 	mask, gesture := make(chan VideoFrame, 1), make(chan VideoFrame, 8)
 	sp := &sessionVideoPipeline{cfg: VideoSessionConfig{DisableSegmentation: true, JPEGQuality: 80,
-		Gesture: &GestureOutputConfig{FPS: 10, MaxDimension: 8, StreamID: "call:tcore:video", Output: gesture}}, frameOut: mask}
+		Gesture: &GestureOutputConfig{FPS: 10, MaxDimension: 8, StreamID: "call:tcore:video", Output: gesture}}, frameOut: mask,
+		gestureSampler: newFrameSampler(10, 2)}
 	f := &video.Frame{Width: 8, Height: 4, PixelFormat: video.PixelFormatYUV420P, StrideY: 8, StrideCb: 4, StrideCr: 4,
 		Y: make([]byte, 32), Cb: make([]byte, 8), Cr: make([]byte, 8)}
 	for i := range 5 {
 		f.TimestampMs = int64(i * 100)
-		sp.handleDecodedFrame(f)
+		sp.handleDecodedFrame(f, 0)
 	}
-	if len(gesture) != 5 || len(mask) != 0 || sp.hasMediaSample || sp.aiFrameSeq.Load() != 0 || sp.framesOut.Load() != 5 {
+	// Bộ lấy mẫu segmentation không được hỏi: due() đặt pending (review lần 5 #5), không take thì taken vẫn false.
+	if len(gesture) != 5 || len(mask) != 0 || sp.mediaSampler.pending || sp.mediaSampler.taken ||
+		sp.aiFrameSeq.Load() != 0 || sp.framesOut.Load() != 5 {
 		t.Fatalf("gesture-only generated mask work: gesture=%d masks=%d frames=%d", len(gesture), len(mask), sp.framesOut.Load())
 	}
 	if sp.decodeErrs.Load() != 0 {
@@ -64,11 +66,12 @@ func TestGestureOnlySkipsSegmentationPreprocessing(t *testing.T) {
 func TestEngineSourceEncodesOneAspectPreservingOutput(t *testing.T) {
 	out, unusedGesture := make(chan VideoFrame, 8), make(chan VideoFrame, 8)
 	sp := &sessionVideoPipeline{cfg: VideoSessionConfig{SessionID: "call-tcore", StreamID: "call:tcore:video", SourceMaxDimension: 4, JPEGQuality: 80,
-		Gesture: &GestureOutputConfig{FPS: 15, MaxDimension: 4, Output: unusedGesture}}, frameOut: out, aiInterval: 100 * time.Millisecond}
+		Gesture: &GestureOutputConfig{FPS: 15, MaxDimension: 4, Output: unusedGesture}}, frameOut: out,
+		mediaSampler: newFrameSampler(10, 2), gestureSampler: newFrameSampler(15, 2)}
 	f := &video.Frame{Width: 8, Height: 4, PixelFormat: video.PixelFormatYUV420P, StrideY: 8, StrideCb: 4, StrideCr: 4, Y: make([]byte, 32), Cb: make([]byte, 8), Cr: make([]byte, 8)}
 	for i := 0; i < 5; i++ {
 		f.TimestampMs = int64(i * 50)
-		sp.handleDecodedFrame(f)
+		sp.handleDecodedFrame(f, 0)
 	}
 	if len(out) != 3 || len(unusedGesture) != 0 {
 		t.Fatalf("source still fans out at gateway: source=%d gesture=%d", len(out), len(unusedGesture))
@@ -83,11 +86,11 @@ func TestEngineSourceEncodesOneAspectPreservingOutput(t *testing.T) {
 
 func TestEngineSourceSamplingToleratesMillisecondTimestamps(t *testing.T) {
 	out := make(chan VideoFrame, 32)
-	sp := &sessionVideoPipeline{cfg: VideoSessionConfig{SourceMaxDimension: 4, JPEGQuality: 80}, frameOut: out, aiInterval: time.Second / 15}
+	sp := &sessionVideoPipeline{cfg: VideoSessionConfig{SourceMaxDimension: 4, JPEGQuality: 80}, frameOut: out, mediaSampler: newFrameSampler(15, 2)}
 	f := &video.Frame{Width: 8, Height: 4, PixelFormat: video.PixelFormatYUV420P, StrideY: 8, StrideCb: 4, StrideCr: 4, Y: make([]byte, 32), Cb: make([]byte, 8), Cr: make([]byte, 8)}
 	for i := 0; i < 30; i++ {
 		f.TimestampMs = int64(i * 1000 / 30)
-		sp.handleDecodedFrame(f)
+		sp.handleDecodedFrame(f, 0)
 	}
 	if len(out) != 15 {
 		t.Fatalf("15 FPS source degraded due to timestamp rounding: %d", len(out))

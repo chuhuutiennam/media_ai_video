@@ -127,9 +127,10 @@ func TestDecoder_MaxDimensions(t *testing.T) {
 	}
 }
 
-// Stream main profile có B-frame: RTP ts theo thứ tự decode không tăng đều (I P B B ...).
-// Frame ra theo thứ tự hiển thị phải mang đúng ts của chính nó và tăng dần.
-func TestDecoder_BFrameTimestampsFollowFrames(t *testing.T) {
+// genBFrameAUs: stream main profile có B-frame (64x64, 10 fps, 2 s, -bf 2) — AU theo thứ tự decode và pts
+// (90 kHz) của từng AU; pts theo thứ tự decode không tăng đều (I P B B ...). Cần ffmpeg và ffprobe.
+func genBFrameAUs(t *testing.T) (aus [][][]byte, pts []uint64) {
+	t.Helper()
 	requireFFmpeg(t)
 	if _, err := exec.LookPath("ffprobe"); err != nil {
 		t.Skip("ffprobe not found on PATH — cần để lấy pts của fixture, skip")
@@ -151,7 +152,6 @@ func TestDecoder_BFrameTimestampsFollowFrames(t *testing.T) {
 		"-x264-params", "b-adapt=0:b-pyramid=none:scenecut=0:keyint=100", "-pix_fmt", "yuv420p", mp4)
 	run("ffmpeg", "-hide_banner", "-loglevel", "error", "-i", mp4, "-c", "copy", "-bsf:v", "h264_mp4toannexb", "-f", "h264", raw)
 	// pts theo thứ tự packet (= thứ tự decode) → RTP ts của từng AU (RTP ts = thời điểm hiển thị).
-	var pts []uint64
 	probe := run("ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "packet=pts_time", "-of", "csv=p=0", mp4)
 	for _, line := range strings.Fields(string(probe)) {
 		v, err := strconv.ParseFloat(strings.TrimSuffix(line, ","), 64)
@@ -164,14 +164,20 @@ func TestDecoder_BFrameTimestampsFollowFrames(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	aus := splitAnnexBIntoFrames(data)
+	aus = splitAnnexBIntoFrames(data)
 	if len(aus) != len(pts) {
 		t.Fatalf("AU=%d nhưng pts=%d", len(aus), len(pts))
 	}
 	if sort.SliceIsSorted(pts, func(i, j int) bool { return pts[i] < pts[j] }) {
 		t.Fatal("fixture không có B-frame (pts theo thứ tự decode đã tăng dần)")
 	}
+	return aus, pts
+}
 
+// Stream main profile có B-frame: RTP ts theo thứ tự decode không tăng đều (I P B B ...).
+// Frame ra theo thứ tự hiển thị phải mang đúng ts của chính nó và tăng dần.
+func TestDecoder_BFrameTimestampsFollowFrames(t *testing.T) {
+	aus, pts := genBFrameAUs(t)
 	want := append([]uint64(nil), pts...)
 	sort.Slice(want, func(i, j int) bool { return want[i] < want[j] })
 	for _, tc := range []struct {

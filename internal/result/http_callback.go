@@ -16,6 +16,7 @@ import (
 	"media-ai-gateway/internal/pipeline"
 
 	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
 	"golang.org/x/net/http2"
 )
 
@@ -178,17 +179,84 @@ func newCallbackPayload(r pipeline.RecognitionResult) callbackPayload {
 		EventType:         eventTypeOf(r),
 		RecognitionResult: r,
 	}
-	if r.MediaResources != nil {
-		mr := r.MediaResources.TAccess
-		if mr == nil {
-			mr = r.MediaResources.TCore
-		}
-		if mr != nil {
-			p.ContextID = mr.ContextID
-			p.TerminationID = mr.TerminationID
-		}
+	if mr := callbackResource(r); mr != nil {
+		p.ContextID = mr.ContextID
+		p.TerminationID = mr.TerminationID
 	}
 	return p
+}
+
+// callbackResource: tài nguyên MF mà callback ghi contextId/terminationId (tAccess, không có thì tCore).
+func callbackResource(r pipeline.RecognitionResult) *pipeline.MediaResource {
+	if r.MediaResources == nil {
+		return nil
+	}
+	if r.MediaResources.TAccess != nil {
+		return r.MediaResources.TAccess
+	}
+	return r.MediaResources.TCore
+}
+
+// HTTPLogConfig (log.video_results): log Debug bản tin HTTP/2 gửi MF cho kết quả có LogTrace (được chọn mẫu
+// khi nhận từ AI). Chỉ áp dụng cho callback thường; chế độ keyword có log riêng (keyword: http request/response).
+type HTTPLogConfig struct {
+	Enabled      bool   // every_n > 0 và http: true
+	Body         string // none: chỉ frame_id | compact: tóm tắt kết quả + contextId | full: body JSON thô
+	BodyMaxBytes int    // full: cắt body dài hơn số byte này (body_truncated: true)
+}
+
+// WithHTTPLog bật log Debug bản tin HTTP/2 cho kết quả có LogTrace.
+func (s *HTTPCallbackSink) WithHTTPLog(cfg HTTPLogConfig) *HTTPCallbackSink {
+	s.httpLog = cfg
+	return s
+}
+
+// logHTTPRequest log Debug một lần gửi callback (mỗi lần thử một dòng). Level info: không dựng trường.
+func (s *HTTPCallbackSink) logHTTPRequest(r pipeline.RecognitionResult, destination string, body []byte, attempt int) {
+	ce := zap.L().Check(zapcore.DebugLevel, "callback: http request")
+	if ce == nil {
+		return
+	}
+	f := []zap.Field{zap.String("session_id", r.SessionID), zap.String("event_type", eventTypeOf(r)),
+		zap.String("method", http.MethodPost), zap.String("url", destination), zap.Int("attempt", attempt), zap.Int("body_bytes", len(body))}
+	if s.httpLog.Body == "compact" {
+		f = append(f, pipeline.VideoResultLogFields(r)...)
+		if mr := callbackResource(r); mr != nil {
+			f = append(f, zap.String("context_id", mr.ContextID), zap.String("termination_id", mr.TerminationID))
+		}
+	} else {
+		f = append(f, zap.Int64("frame_id", pipeline.VideoResultFrameID(r)))
+	}
+	if s.httpLog.Body == "full" {
+		logged := body
+		if max := s.httpLog.BodyMaxBytes; max > 0 && len(logged) > max {
+			logged = logged[:max]
+			f = append(f, zap.Bool("body_truncated", true))
+		}
+		f = append(f, zap.ByteString("body", logged))
+	}
+	ce.Write(f...)
+}
+
+// logHTTPResult log Debug kết quả một lần gửi: response (status, giao thức) hoặc lỗi mạng.
+func logHTTPResult(r pipeline.RecognitionResult, attempt int, elapsed time.Duration, resp *http.Response, err error) {
+	msg := "callback: http response"
+	if err != nil {
+		msg = "callback: http error"
+	}
+	ce := zap.L().Check(zapcore.DebugLevel, msg)
+	if ce == nil {
+		return
+	}
+	f := []zap.Field{zap.String("session_id", r.SessionID), zap.String("event_type", eventTypeOf(r)),
+		zap.Int64("frame_id", pipeline.VideoResultFrameID(r)), zap.Int("attempt", attempt),
+		zap.Float64("elapsed_ms", float64(elapsed.Microseconds())/1000)}
+	if err != nil {
+		f = append(f, zap.Error(err))
+	} else {
+		f = append(f, zap.Int("status", resp.StatusCode), zap.String("protocol", resp.Proto))
+	}
+	ce.Write(f...)
 }
 
 // HTTPCallbackSink POST RecognitionResult tới một HTTP/2 endpoint.
@@ -215,6 +283,7 @@ type HTTPCallbackSink struct {
 	retries        atomic.Uint64       // tổng số lần retry đã thực hiện
 	pool           *CallbackHTTPClient // shared per-task transports, pooled across sessions
 	keywords       *gestureKeywordSink
+	httpLog        HTTPLogConfig // log.video_results: log Debug bản tin HTTP/2 của kết quả có LogTrace
 }
 
 // Retries trả về tổng số lần retry đã thực hiện (không tính lần gửi đầu tiên).
@@ -307,6 +376,8 @@ func (s *HTTPCallbackSink) Send(ctx context.Context, r pipeline.RecognitionResul
 // post shares retry, per-attempt deadlines and per-task HTTP/2 pools between
 // legacy callbacks and keyword requests. Retries keep the same body and key.
 func (s *HTTPCallbackSink) post(ctx context.Context, r pipeline.RecognitionResult, destination string, body []byte, idempotencyKey string) error {
+	// Callback thường của kết quả được chọn mẫu; keyword (idempotencyKey) đã có log Info riêng.
+	trace := idempotencyKey == "" && r.LogTrace && s.httpLog.Enabled
 	var lastErr error
 	for attempt := 0; attempt <= s.MaxRetry; attempt++ {
 		if attempt > 0 {
@@ -339,8 +410,15 @@ func (s *HTTPCallbackSink) post(ctx context.Context, r pipeline.RecognitionResul
 		if s.pool != nil {
 			client = s.pool.clientFor(r)
 		}
+		if trace {
+			s.logHTTPRequest(r, destination, body, attempt+1)
+		}
+		start := time.Now()
 		resp, err := client.Do(req)
 		reqCancel()
+		if trace {
+			logHTTPResult(r, attempt+1, time.Since(start), resp, err)
+		}
 		if err != nil {
 			lastErr = fmt.Errorf("http_callback: request: %w", err)
 			if idempotencyKey != "" {

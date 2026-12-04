@@ -10,12 +10,15 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/pion/rtp"
 	"golang.org/x/net/http2"
+
+	"media-ai-gateway/internal/debug/rtpcapture"
 )
 
 func main() {
@@ -139,6 +142,8 @@ func send(target string, width, height, fps int, duration time.Duration, input s
 	}
 	start := time.Now()
 	frames := 0
+	// Khoảng phát không có gói marker (luồng MF): frame đếm theo picture, như capturePackets cắt.
+	noMarker := capture && !slices.ContainsFunc(packets, func(p timedPacket) bool { return p.Packet.Marker })
 	droppedSeqs := []uint16{}
 	for index, item := range packets {
 		time.Sleep(time.Until(start.Add(item.Offset)))
@@ -153,7 +158,8 @@ func send(target string, width, height, fps int, duration time.Duration, input s
 		if _, err := conn.Write(data); err != nil {
 			return err
 		}
-		if item.Packet.Marker && !item.Duplicate && len(item.Packet.Payload) > 0 {
+		if !item.Duplicate && len(item.Packet.Payload) > 0 &&
+			(item.Packet.Marker || noMarker && rtpcapture.StartsPicture(item.Packet.Payload)) {
 			frames++
 		}
 	}

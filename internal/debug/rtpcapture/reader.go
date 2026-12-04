@@ -91,8 +91,9 @@ type Stream struct {
 	SSRC        uint32    `json:"ssrc"`
 	PayloadType uint8     `json:"payload_type"`
 	Duration    float64   `json:"duration_sec"`
-	Packets     int       `json:"packets"` // số gói trong capture, kể cả gói trùng
-	Frames      int       `json:"frames"`  // số gói có marker, không tính gói trùng
+	Packets     int       `json:"packets"`  // số gói trong capture, kể cả gói trùng
+	Frames      int       `json:"frames"`   // số gói có marker, không tính gói trùng
+	Pictures    int       `json:"pictures"` // số gói mở picture (StartsPicture), không tính gói trùng; 0 nếu luồng không có SPS và PPS
 	Start       time.Time `json:"start"`
 	End         time.Time `json:"end"`
 	// SPS, PPS: có SPS/PPS trong RTP (gói đơn hoặc STAP-A). Chỉ tính với payload type động (96–127) và
@@ -294,12 +295,13 @@ func Read(paths []string, opt Options) (*Capture, error) {
 	return c, nil
 }
 
-// H264Streams trả bản sao các luồng có SPS và PPS trong RTP và ít nhất một frame, Index đánh
-// lại từ 0 theo danh sách mới. Gói cũng được sao chép: sửa bản sao không đổi luồng gốc.
+// H264Streams trả bản sao các luồng có SPS và PPS trong RTP và ít nhất một frame (gói marker, hoặc
+// picture với nguồn không bật marker), Index đánh lại từ 0 theo danh sách mới. Gói cũng được sao chép:
+// sửa bản sao không đổi luồng gốc.
 func H264Streams(streams []*Stream) []*Stream {
 	var out []*Stream
 	for _, s := range streams {
-		if s.SPS && s.PPS && s.Frames > 0 {
+		if s.SPS && s.PPS && (s.Frames > 0 || s.Pictures > 0) {
 			cp := *s
 			cp.Index = len(out)
 			cp.packets = make([]Packet, len(s.packets))
@@ -603,6 +605,9 @@ func (s *Stream) finish() {
 		s.placeUnconfirmed(j)
 	}
 	s.seen = nil
+	if !s.SPS || !s.PPS {
+		s.Pictures = 0 // gói audio/DTMF có thể trông như slice đầu picture
+	}
 }
 
 func (s *Stream) place(p *rtp.Packet, at time.Time, seq int64, restart bool) {
@@ -631,6 +636,9 @@ func (s *Stream) place(p *rtp.Packet, at time.Time, seq int64, restart bool) {
 		s.Seq.Last = max(s.Seq.Last, seq)
 		if p.Marker && len(p.Payload) > 0 {
 			s.Frames++
+		}
+		if p.PayloadType >= 96 && p.PayloadType <= 127 && StartsPicture(p.Payload) {
+			s.Pictures++
 		}
 		s.noteParameterSets(p)
 	}
@@ -669,6 +677,44 @@ func (s *Stream) noteParameterSets(p *rtp.Packet) {
 		rest = rest[size:]
 	}
 }
+
+// StartsPicture: payload RTP H.264 (RFC 6184) mở một picture, tức chứa slice (type 1, 2, 5) có
+// first_mb_in_slice = 0 (bit đầu sau header NAL là 1), dạng gói đơn, mảnh FU-A đầu hoặc trong STAP-A.
+// Dùng để đếm frame của nguồn không bật marker. Không nhận ra ASO (slice của một picture đến không theo
+// thứ tự) và redundant picture; video xen kẽ gửi theo field (PAFF) tính mỗi field một picture.
+func StartsPicture(payload []byte) bool {
+	if len(payload) < 2 || payload[0]&0x80 != 0 {
+		return false
+	}
+	switch payload[0] & 31 {
+	case 24: // STAP-A
+		for rest := payload[1:]; len(rest) >= 2; {
+			size := int(binary.BigEndian.Uint16(rest))
+			rest = rest[2:]
+			if size == 0 || size > len(rest) {
+				return false
+			}
+			if firstSliceNAL(rest[:size]) {
+				return true
+			}
+			rest = rest[size:]
+		}
+		return false
+	case 28: // FU-A: mảnh đầu (S) của slice, byte sau FU header là đầu slice header
+		return len(payload) >= 3 && payload[1]&0x80 != 0 && sliceType(payload[1]&31) && payload[2]&0x80 != 0
+	default:
+		return firstSliceNAL(payload)
+	}
+}
+
+// firstSliceNAL: nal là slice có first_mb_in_slice = 0. Slice của picture không làm tham chiếu có
+// nal_ref_idc = 0 nên chỉ kiểm forbidden bit.
+func firstSliceNAL(nal []byte) bool {
+	return len(nal) >= 2 && nal[0]&0x80 == 0 && sliceType(nal[0]&31) && nal[1]&0x80 != 0
+}
+
+// sliceType: NAL chứa slice header (slice không phân vùng, phân vùng A, slice IDR).
+func sliceType(t byte) bool { return t == 1 || t == 2 || t == 5 }
 
 // noteNAL ghi nhận nal nếu là SPS (profile H.264 hợp lệ) hoặc PPS. SPS/PPS luôn có nal_ref_idc ≠ 0.
 func (s *Stream) noteNAL(nal []byte) {

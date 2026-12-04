@@ -306,6 +306,7 @@ Các counter `media_ai_jitter_*` cũ không bao phủ video jitter. Gateway bổ
 | decoder_wait_idr_ms_total | Tổng ms chờ IDR, tính theo giờ nhận gói tại listener; chia cho `decoder_wait_idr_episodes_total` ra thời gian đứng hình trung bình |
 | decoder_sessions_waiting_idr | Gauge: số session đang chờ IDR sau khi mất gói |
 | decoder_oversize_frames_total | Frame bị bỏ vì độ phân giải vượt `video.max_width`/`max_height` (so theo khung, không phân biệt ngang/dọc). Không tính vào `decode_errors_total`. Lần đầu mỗi session có log WARN `pipeline: video: độ phân giải vượt video.max_width/max_height, bỏ frame` |
+| decoder_inferred_frame_boundaries_total | Frame decoder tự đóng khi slice đầu frame sau tới, vì nguồn không bật marker và giữ nguyên RTP timestamp (MF thật). Khác 0 là nguồn không theo RFC 6184; chỉ có khi bật `video.rtp_compat.infer_frame_boundary`. Lần đầu mỗi session có log INFO `pipeline: video: nguồn RTP không bật marker cuối frame, decoder tự đóng frame theo slice header`. Xem [giai-phap-video-rtp-mf-compat.md](giai-phap-video-rtp-mf-compat.md) |
 
 Counter này được giữ trong vòng đời server/coordinator, không giữ reference tới
 session đã đóng. Không cộng lost và dropped như hai tập packet độc lập. Đối chiếu

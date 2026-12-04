@@ -295,6 +295,12 @@ type report struct {
 	LostSeqs     []int                  `json:"lost_seq_list"`     // seq 16 bit như Wireshark, tối đa maxLostSeqs
 	OutputH264   string                 `json:"output_h264"`
 	Notes        []string               `json:"notes"`
+
+	// constantTS: mọi gói có dữ liệu (không tính gói trùng) cùng RTP timestamp rtpTS; pictureSpan: giờ bắt
+	// từ slice đầu picture đầu tới picture cuối (chỉ dùng cho notes).
+	constantTS  bool
+	rtpTS       uint32
+	pictureSpan time.Duration
 }
 
 func extract(stdout io.Writer, files []string, splitGap time.Duration, c *rtpcapture.Capture, s *rtpcapture.Stream, dir string) error {
@@ -306,6 +312,8 @@ func extract(stdout io.Writer, files []string, splitGap time.Duration, c *rtpcap
 		Stream: s, H264: stats, Timing: rtpcapture.H264Timing(frames), BrokenFrames: []int{},
 		LostSeqs: lostSeqs(s.RTPPackets(), maxLostSeqs),
 	}
+	r.rtpTS, r.constantTS = constantTimestamp(s.RTPPackets())
+	r.pictureSpan = pictureSpan(s.RTPPackets())
 	dir, err := filepath.Abs(dir)
 	if err != nil {
 		return err
@@ -342,6 +350,18 @@ func notes(r report) []string {
 	out := []string{}
 	if !s.SPS || !s.PPS {
 		out = append(out, "Luồng không có SPS/PPS trong RTP: MP4 tạo ra sẽ không giải mã được.")
+	}
+	if s.Frames == 0 && r.constantTS {
+		rate := ""
+		if s.Pictures > 1 && r.pictureSpan > 0 {
+			rate = fmt.Sprintf(", picture đầu tới picture cuối %.1f s (≈ %.1f fps theo giờ bắt)",
+				r.pictureSpan.Seconds(), float64(s.Pictures-1)/r.pictureSpan.Seconds())
+		}
+		out = append(out, fmt.Sprintf("Luồng không bật marker và RTP timestamp không đổi (luôn %d), không theo RFC 6184 (MF thật "+
+			"gửi như vậy): h264.frames, broken_frames và timing (fps, khoảng cách frame) tính theo marker/RTP timestamp nên "+
+			"không dùng được. Theo slice header có %d picture%s. stream.h264 vẫn đủ dữ liệu, MP4 xem được vì "+
+			"ffmpeg tách frame theo slice header. Gateway chỉ ra frame từ luồng này khi bật video.rtp_compat "+
+			"(infer_frame_boundary, arrival_timestamp; mặc định bật).", r.rtpTS, s.Pictures, rate))
 	}
 	if s.Seq.Lost > 0 {
 		seqs := make([]string, 0, maxNoteSeqs)
@@ -412,6 +432,38 @@ func notes(r report) []string {
 			"đã bỏ qua: dùng file gateway ghi hoặc bắt bằng tcpdump -i <interface>.", r.Capture.UnknownLink))
 	}
 	return out
+}
+
+// constantTimestamp: các gói có dữ liệu (không tính gói trùng), ít nhất hai gói, cùng một RTP timestamp.
+func constantTimestamp(packets []rtpcapture.Packet) (uint32, bool) {
+	n, ts := 0, uint32(0)
+	for _, p := range packets {
+		if p.Duplicate || len(p.RTP.Payload) == 0 {
+			continue
+		}
+		if n > 0 && p.RTP.Timestamp != ts {
+			return 0, false
+		}
+		n, ts = n+1, p.RTP.Timestamp
+	}
+	return ts, n >= 2
+}
+
+// pictureSpan: giờ bắt từ gói mở picture (rtpcapture.StartsPicture) sớm nhất tới muộn nhất, không tính gói trùng.
+func pictureSpan(packets []rtpcapture.Packet) time.Duration {
+	var first, last time.Time
+	for _, p := range packets {
+		if p.Duplicate || !rtpcapture.StartsPicture(p.RTP.Payload) {
+			continue
+		}
+		if first.IsZero() || p.Time.Before(first) {
+			first = p.Time
+		}
+		if p.Time.After(last) {
+			last = p.Time
+		}
+	}
+	return last.Sub(first)
 }
 
 // lostSeqs liệt kê các seq không có trong luồng (giữa seq nhỏ nhất và lớn nhất), dạng 16 bit như

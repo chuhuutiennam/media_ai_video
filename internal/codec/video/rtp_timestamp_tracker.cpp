@@ -24,7 +24,8 @@ uint64_t RtpTimestampTracker::Extend(uint32_t rtp_ts) {
     if (delta < 0) {
         const uint64_t backward = static_cast<uint64_t>(-delta);
         // A sample before the unsigned origin cannot be represented in the
-        // preceding cycle. Preserve its wire value without advancing the clock.
+        // preceding cycle. Preserve its wire value without advancing the clock
+        // (> highest_extended_: ToMilliseconds trả 0 cho giá trị này).
         if (backward > highest_extended_) return static_cast<uint64_t>(rtp_ts);
         return highest_extended_ - backward;
     }
@@ -34,8 +35,12 @@ uint64_t RtpTimestampTracker::Extend(uint32_t rtp_ts) {
 
 int64_t RtpTimestampTracker::ToMilliseconds(uint64_t extended_ts) const {
     // Frame ra theo thứ tự hiển thị có thể mang ts nhỏ hơn AU đầu tiên (khi đó base) → 0,
-    // không để phép trừ unsigned quay vòng thành số rất lớn.
-    if (!base_set_ || extended_ts < base_extended_) return 0;
+    // không để phép trừ unsigned quay vòng thành số rất lớn. Mẫu lùi quá gốc (Extend giữ giá trị wire, lúc
+    // đó > highest_extended_; giá trị Extend trả cho mẫu khác không vượt highest_extended_) cũng nằm trước
+    // AU đầu → 0, không thành ~13 h. Phép so dùng highest_extended_ lúc frame ra: frame chờ reorder mà trong
+    // lúc đó RTP tiến gần 2^32 tick (hai bước ~2^31) thì không nhận ra — chỉ ở luồng có B-frame với timestamp
+    // rác (docs/giai-phap-video-rtp-mf-compat.md §6).
+    if (!base_set_ || extended_ts < base_extended_ || extended_ts > highest_extended_) return 0;
     uint64_t delta = extended_ts - base_extended_;
     return static_cast<int64_t>(delta * 1000 / kRtpClockHz);
 }

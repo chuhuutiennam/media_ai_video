@@ -93,7 +93,8 @@ video:
 
 Thông số AI của từng dịch vụ nằm trong chính dịch vụ đó (`segmentation` / `gesture`, §4.7).
 Phần dùng chung mọi dịch vụ vẫn ở `video.*`: `jpeg_quality`, `frame_queue_size`, `max_width/height`,
-`worker_count`, `job_queue_size`, `jitter`, `video.ai.*`.
+`worker_count`, `job_queue_size`, `jitter`, `rtp_compat`, `sample_burst` (lấy mẫu `infer_fps` bù tối đa N frame
+nguồn gửi dồn, xem [giai-phap-video-rtp-mf-compat.md](giai-phap-video-rtp-mf-compat.md) §4.5), `video.ai.*`.
 
 Validate khi `Load` (sai thì gateway không khởi động, báo lỗi rõ):
 

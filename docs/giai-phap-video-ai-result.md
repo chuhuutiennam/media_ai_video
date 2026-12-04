@@ -17,6 +17,8 @@ AI Engine nằm ngoài phạm vi.
    mask đưa vào `VideoMaskResultQueue` (đầy thì chờ, áp lực ngược về worker), gesture vào
    `GestureResultQueue` (đầy thì bỏ).
 4. `coordinator.pumpResults` bỏ mask `status != ok`, đẩy dispatcher theo lane → HTTP callback MF.
+   Log Debug từng kết quả nhận và bản tin HTTP/2 gửi MF (lấy mẫu): `log.video_results`, xem
+   [giai-phap-log-ket-qua-ai-video.md](giai-phap-log-ket-qua-ai-video.md).
 5. Lỗi stream → `runWithReconnect`: mã vĩnh viễn dừng hẳn, mã khác thử lại tối đa `video.ai.max_retry`.
 
 ## 2. Lỗi đã xác nhận bằng chạy thật (main `2fec84f`, WSL, mock AI)

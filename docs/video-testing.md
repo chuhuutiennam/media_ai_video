@@ -391,6 +391,15 @@ Lưu ý:
   trong header file (Python dpkt) vẫn đọc được, tới 262144 byte.
 - Cột `SPS/PPS` của `--list` và luồng H264 của `mock-video-rtp-sender --pcap-stream` chỉ tính payload type
   động (96–127) có SPS (profile H.264 hợp lệ) và PPS: luồng audio/DTMF không bị đếm.
+- Luồng không bật marker và giữ nguyên RTP timestamp (MF thật, trace server 2026-12-03): `notes` có dòng
+  "Luồng không bật marker và RTP timestamp không đổi…" kèm số picture (`stream.pictures`, đếm slice đầu frame)
+  và fps theo giờ bắt; `h264.frames`, `broken_frames`, `timing` tính theo marker/RTP timestamp nên không dùng
+  được. `mock-video-rtp-sender --inspect` có thêm khoá `pictures` và nhận luồng này (`frames` 0, `pictures` > 0);
+  khoảng phát không có marker thì cắt trước slice đầu của picture cuối, `frames` trong kết quả `sent` đếm theo
+  picture. Chỉ số `--pcap-stream` tính cả luồng không marker (theo thứ tự gói đầu), nên capture lẫn hai loại
+  có thể đổi chỉ số so với trước: xem `input.json` trước khi chọn `--pcap-tcore-stream`/`--pcap-taccess-stream`.
+  `--frames-dir` và E2E (kiểm độ phủ theo RTP timestamp của mask) không dùng được với luồng này. Xem
+  [giai-phap-video-rtp-mf-compat.md](giai-phap-video-rtp-mf-compat.md).
 - `--split-gap` đo khoảng lặng giữa hai gói liên tiếp của cùng flow: hai cuộc gọi cách nhau ít hơn thế gộp
   thành một luồng (chỗ nối là `restarts` nếu dãy số bắt đầu lại); giảm `--split-gap` để tách.
 - `tcpdump -i any` bản mới ghi kiểu Linux SLL2, công cụ chưa đọc được: gói của nó được đếm vào
@@ -792,3 +801,20 @@ rồi restart worker để nạp lại. Điều này tăng thời gian chờ cal
 vẫn tái diễn. Hạ FPS/giảm I/O là bước chẩn đoán tải, không phải bằng chứng đã sửa
 mọi nguyên nhân timeout. Một lần chạy có packet loss hoặc frame coverage không
 đủ vẫn phải FAIL dù hết lỗi gRPC.
+
+### Lần theo kết quả AI và bản tin gửi MF (`log.video_results`)
+
+Ở `log.level: "info"`, `gateway.log` không có dòng nào cho từng kết quả mask/gesture. Muốn xem gateway
+nhận gì từ AI và gửi gì sang MF, chép profile rồi đổi **hai chỗ**: `log.level: "debug"` và
+`log.video_results.every_n` (1 = mọi kết quả, N = kết quả đầu + mỗi N kết quả theo stream). Truyền bản chép
+qua `--gateway-config`. Các dòng (đều Debug):
+
+- `ai: video result received` — ngay khi nhận từ AI (`frame_id`, `status`, mask `mask_w/mask_h/rle_runs/ai_latency_ms`,
+  gesture `response_id/hands/labels/reactions`);
+- `callback: http request` / `callback: http response` / `callback: http error` — mỗi lần thử POST
+  callback thường sang MF (`attempt`, `body_bytes`, `status`, `protocol`, `elapsed_ms`); `http_body`
+  `none | compact | full` chọn mức chi tiết body. Chế độ keyword giữ log riêng `keyword: http request/response` (Info).
+
+Ghép theo `session_id` + `frame_id`. Đối chiếu số dòng `ai: video result received` với
+`media_ai_video_ai_results_received_total`: với N, số dòng = ⌈kết quả/N⌉. Chi tiết:
+[giai-phap-log-ket-qua-ai-video.md](giai-phap-log-ket-qua-ai-video.md).

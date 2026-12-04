@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
 	"media-ai-gateway/internal/pipeline"
 )
 
@@ -69,6 +70,10 @@ type VideoStream struct {
 
 	firstResultMs atomic.Int64
 	totals        *videoCounters
+
+	// resultNo: số kết quả đã nhận theo loại (0 mask, 1 gesture), để chọn mẫu log.video_results.
+	// Chỉ runRecv dùng; các runRecv của một stream chạy lần lượt (runPair chờ xong mới mở lại).
+	resultNo [2]uint64
 
 	sourceMode       bool
 	aiService        string
@@ -375,6 +380,7 @@ func (s *VideoStream) runRecv(ctx context.Context, client VideoStreamClient, res
 				s.totals.resultErrors.Add(1)
 			}
 		}
+		s.traceResult(&r)
 
 		target := resultOut
 		if r.IsVideoGesture() && s.gestureResultOut != nil {
@@ -406,6 +412,37 @@ func (s *VideoStream) runRecv(ctx context.Context, client VideoStreamClient, res
 			}
 		}
 	}
+}
+
+// traceResult chọn mẫu theo log.video_results.every_n: kết quả đầu tiên và mỗi N kết quả của stream, đếm riêng
+// mask và gesture (nhánh AI Engine mang cả hai trên một stream). Kết quả được chọn mang LogTrace để bộ gửi callback
+// log bản tin HTTP/2 của đúng kết quả đó, và được log Debug tại đây, ngay khi nhận từ AI.
+func (s *VideoStream) traceResult(r *pipeline.RecognitionResult) {
+	n := s.cfg.ResultLogEveryN
+	if n <= 0 {
+		return
+	}
+	kind := 0
+	if r.IsVideoGesture() {
+		kind = 1
+	}
+	s.resultNo[kind]++
+	no := s.resultNo[kind]
+	if (no-1)%uint64(n) != 0 {
+		return
+	}
+	r.LogTrace = true
+	ce := zap.L().Check(zapcore.DebugLevel, "ai: video result received")
+	if ce == nil {
+		return // level info: không dựng trường log
+	}
+	aiService := r.AIService
+	if aiService == "" {
+		aiService = s.aiService
+	}
+	ce.Write(append([]zap.Field{zap.String("session_id", s.SessionID), zap.String("stream_id", s.StreamID),
+		zap.String("ai_service", aiService), zap.String("kind", r.Kind), zap.Uint64("result_no", no)},
+		pipeline.VideoResultLogFields(*r)...)...)
 }
 
 // VideoManager manages one stream per legacy session or (session, AI task). API/behavior đối xứng với

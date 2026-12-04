@@ -65,6 +65,12 @@ timestamp_ms = floor((extended_rtp_timestamp - base_extended_rtp_timestamp) * 10
 
 Ví dụ RTP `90000 → 108000 → 126000` tương ứng `0 → 200 → 400 ms` nếu mốc đầu là `90000`. Frame đầu thực sự gửi AI có thể có `timestamp_ms > 0` nếu RTPGW đã bỏ qua các frame trước. Không tính trực tiếp từ timestamp 32 bit khi nó wrap.
 
+Ngoại lệ của công thức trên (chi tiết: `giai-phap-video-rtp-mf-compat.md` §4, §6); `timestamp_ms` gửi AI vẫn luôn tăng nghiêm ngặt:
+
+- Frame có RTP timestamp trước frame đầu, kể cả trước gốc vòng 32 bit (khi đó `extended_rtp_timestamp` là giá trị 32 bit gốc): decoder tính `0` — không tăng so với frame trước, nên áp dụng mục dưới.
+- RTP timestamp không tăng (MF gửi luôn `0`, hoặc lặp/lùi): từ frame đó, mặc định (`video.rtp_compat.arrival_timestamp: true`) `timestamp_ms` lấy theo giờ RTPGW nhận gói, nối tiếp giá trị trước; `rtp_timestamp`/`extended_rtp_timestamp` vẫn là giá trị nguồn gửi.
+- RTP timestamp nhảy tới (nguồn khởi động lại đồng hồ RTP): `timestamp_ms` nhảy theo, tối đa ~6.6 giờ; AI thấy như một khoảng nguồn không gửi frame.
+
 **Mốc kiểm tra timestamp:** `last_timestamp` ban đầu là `-1`, được cập nhật ngay sau khi `segment_async` nhận frame thành công, trước kết quả callback. Lỗi callback/RLE vẫn có thể đã tiêu thụ timestamp; lỗi encoding/JPEG xảy ra trước đó thì chưa cập nhật mốc. Khuyến nghị RTPGW luôn dùng timestamp mới lớn hơn cho frame kế tiếp, không gửi lại cùng timestamp sau lỗi.
 
 ## 3. Các trường AI → RTPGW

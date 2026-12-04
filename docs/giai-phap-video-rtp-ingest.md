@@ -170,3 +170,9 @@ Ghi chú fixture test: `decoder_test.go` (160x120) bị x264 `zerolatency` nhi�
 (đo: 10 frame, 20 slice) nên helper tách nhầm thành 2 AU; đã sửa bằng `-threads 1` trong `de1e60b`.
 `coordinator/video_e2e_test.go` (64x64) đo ra 10 frame / 10 slice, không bị; vẫn thêm `-threads 1`
 để fixture không phụ thuộc số luồng máy hay độ phân giải.
+
+### 6.3 MF gửi RTP timestamp 0, không marker (2026-12-03)
+
+Trace server 2026-12-03 cho thấy MF thật không theo RFC 6184 (timestamp luôn 0, không marker): gateway
+trước đó không ra frame nào. Đã xử lý bằng `video.rtp_compat`, xem
+[giai-phap-video-rtp-mf-compat.md](giai-phap-video-rtp-mf-compat.md).

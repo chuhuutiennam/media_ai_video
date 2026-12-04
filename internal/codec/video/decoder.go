@@ -95,6 +95,7 @@ type Stats struct {
 	WaitIDREpisodes      uint64 // số lần bắt đầu chờ IDR do mất gói/AU hỏng (không tính đầu stream)
 	WaitingForIDR        bool   // đang chờ IDR (kể cả đầu stream)
 	OversizeFrames       uint64 // frame bị bỏ vì vượt MaxWidth/MaxHeight (không tính vào DecodeErrors)
+	InferredAUBoundaries uint64 // AU đóng theo slice header vì nguồn không bật marker, timestamp không đổi
 }
 
 // Config khớp VideoDecoderConfig. Numeric fields set to zero retain C++
@@ -107,6 +108,11 @@ type Config struct {
 	MaxAccessUnitSize   int
 	MaxWidth, MaxHeight int
 	MaxReadyFrames      int
+	// DisableAUBoundaryInference: chỉ đóng access unit theo marker / timestamp đổi (RFC 6184). Mặc
+	// định (false) còn đóng AU khi slice đầu frame sau (first_mb_in_slice = 0) tới — nguồn như MF không
+	// bật marker và giữ nguyên RTP timestamp. Tắt hẳn cho luồng từ gói marker đầu tiên, nên luồng có
+	// marker ráp AU như RFC 6184.
+	DisableAUBoundaryInference bool
 }
 
 // Decoder là handle Go-facing cho 1 phiên decode video (1 session/stream).
@@ -133,6 +139,8 @@ func NewDecoder(cfg Config) (*Decoder, error) {
 			max_width:            C.int(cfg.MaxWidth),
 			max_height:           C.int(cfg.MaxHeight),
 			max_ready_frames:     C.int(cfg.MaxReadyFrames),
+
+			disable_au_boundary_inference: boolToCInt(cfg.DisableAUBoundaryInference),
 		}
 		handle = C.video_decoder_create_with_config(&cCfg)
 	}
@@ -239,6 +247,7 @@ func (d *Decoder) Stats() Stats {
 		WaitIDREpisodes:      uint64(s.wait_idr_episodes),
 		WaitingForIDR:        s.waiting_for_idr != 0,
 		OversizeFrames:       uint64(s.oversize_frames),
+		InferredAUBoundaries: uint64(s.inferred_au_boundaries),
 	}
 }
 

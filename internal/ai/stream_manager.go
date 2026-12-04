@@ -31,6 +31,9 @@ type Config struct {
 	RetryBackoff       time.Duration // initial backoff between reconnect attempts; 0 → 1s
 	FirstChunkTimeout  time.Duration // max wait for first AudioChunk after stream opens; 0 = no deadline
 	RecvIdleTimeout    time.Duration // max wait between consecutive Recv() results; 0 = no timeout
+	// ResultLogEveryN (chỉ nhánh video, log.video_results.every_n): log Debug "ai: video result received" cho
+	// kết quả đầu tiên và mỗi N kết quả của từng stream, đếm riêng mask và gesture; 0 = tắt.
+	ResultLogEveryN int
 }
 
 // DefaultConfig trả về cấu hình mặc định phù hợp với production.

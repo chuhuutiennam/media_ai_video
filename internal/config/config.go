@@ -177,6 +177,25 @@ type VideoSection struct {
 	Services map[string]VideoServiceSection `yaml:"services"`
 
 	Jitter VideoJitterSection `yaml:"jitter"`
+
+	RTPCompat VideoRTPCompatSection `yaml:"rtp_compat"`
+
+	// SampleBurst: lấy mẫu infer_fps / gesture fps theo tốc độ trung bình, bù tối đa N frame khi nguồn gửi
+	// dồn (MF gửi cặp frame cách 1 ms rồi nghỉ). 1 = không bù: mỗi frame lấy cách frame lấy trước
+	// ≥ 1/fps − 1 ms (timestamp ms nguyên). 1..8, chỉ kiểm khi video.enabled.
+	SampleBurst int `yaml:"sample_burst"`
+}
+
+// VideoRTPCompatSection: video.rtp_compat — chịu nguồn RTP H.264 không theo RFC 6184 (MF thật gửi RTP
+// timestamp luôn 0 và không bật marker: thiếu nó gateway không ra frame nào, AI không nhận gì). Cả hai
+// mặc định bật; luồng chuẩn (có marker, timestamp tăng) không bị ảnh hưởng.
+type VideoRTPCompatSection struct {
+	// InferFrameBoundary: luồng chưa gửi gói marker nào thì decoder đóng frame khi slice đầu frame sau
+	// tới (trễ thêm ~1 frame). false = chỉ đóng frame theo marker / RTP timestamp đổi.
+	InferFrameBoundary bool `yaml:"infer_frame_boundary"`
+	// ArrivalTimestamp: RTP timestamp của frame không tăng thì timestamp_ms (lấy mẫu infer_fps, gửi AI)
+	// theo giờ nhận gói, tăng ít nhất 1 ms mỗi frame. false = luôn theo RTP timestamp.
+	ArrivalTimestamp bool `yaml:"arrival_timestamp"`
 }
 
 // VideoJitterSection: jitter buffer riêng cho RTP video từ MF.
@@ -279,6 +298,37 @@ type LogSection struct {
 	Level              string `yaml:"level"`                // debug | info | warn | error
 	Format             string `yaml:"format"`               // json | text
 	MonitorIntervalSec int    `yaml:"monitor_interval_sec"` // in chu kỳ stats; 0 = tắt
+
+	VideoResults VideoResultLogSection `yaml:"video_results"`
+}
+
+// VideoResultLogSection (log.video_results): log Debug kết quả AI video gateway nhận (mask, gesture) và
+// bản tin HTTP/2 gửi MF của kết quả đó, lấy mẫu theo stream. Chỉ in khi log.level: debug.
+type VideoResultLogSection struct {
+	EveryN           int    `yaml:"every_n"`             // 0 = tắt; 1 = mọi kết quả; N = kết quả đầu + mỗi N kết quả (theo stream AI, riêng mask/gesture)
+	HTTP             bool   `yaml:"http"`                // log thêm request/response HTTP/2 gửi MF (callback thường; keyword có log riêng)
+	HTTPBody         string `yaml:"http_body"`           // none | compact | full
+	HTTPBodyMaxBytes int    `yaml:"http_body_max_bytes"` // http_body: full — cắt body dài hơn
+}
+
+func (v VideoResultLogSection) validate() error {
+	if v.EveryN < 0 {
+		return fmt.Errorf("log.video_results.every_n must be >= 0, got %d", v.EveryN)
+	}
+	switch v.HTTPBody {
+	case "none", "compact", "full":
+	default:
+		return fmt.Errorf("log.video_results.http_body must be none, compact or full, got %q", v.HTTPBody)
+	}
+	if v.HTTPBody == "full" && v.HTTPBodyMaxBytes < 1 {
+		return fmt.Errorf("log.video_results.http_body_max_bytes must be >= 1 when http_body is full, got %d", v.HTTPBodyMaxBytes)
+	}
+	return nil
+}
+
+// toHTTPLog: log HTTP chỉ cho kết quả được chọn mẫu, nên tắt khi every_n = 0.
+func (v VideoResultLogSection) toHTTPLog() result.HTTPLogConfig {
+	return result.HTTPLogConfig{Enabled: v.EveryN > 0 && v.HTTP, Body: v.HTTPBody, BodyMaxBytes: v.HTTPBodyMaxBytes}
 }
 
 // Default trả về GatewayConfig với giá trị mặc định sẵn sàng cho production.
@@ -342,6 +392,8 @@ func Default() GatewayConfig {
 			JPEGQuality:       80,
 			DefaultEffectType: "bg_blur",
 			FrameQueueSize:    3, // queue ngắn, drop-oldest — ưu tiên latency hơn đầy đủ
+			RTPCompat:         VideoRTPCompatSection{InferFrameBoundary: true, ArrivalTimestamp: true},
+			SampleBurst:       pipeline.DefaultSampleBurst,
 			AI: VideoAISection{
 				SourceMaxDimension: 640,
 				OpenTimeoutMs:      5000,
@@ -395,6 +447,7 @@ func Default() GatewayConfig {
 			Level:              "info",
 			Format:             "json",
 			MonitorIntervalSec: 60,
+			VideoResults:       VideoResultLogSection{EveryN: 0, HTTP: true, HTTPBody: "compact", HTTPBodyMaxBytes: 4096},
 		},
 	}
 }
@@ -472,11 +525,17 @@ func Load(path string) (GatewayConfig, error) {
 	if err := cfg.Callback.GestureKeywords.Validate(); err != nil {
 		return GatewayConfig{}, fmt.Errorf("callback.gesture_keywords: %w", err)
 	}
+	if err := cfg.Log.VideoResults.validate(); err != nil {
+		return GatewayConfig{}, err
+	}
 	if cfg.RTP.EvenPorts && cfg.RTP.PortStart > 0 && cfg.RTP.PortStart%2 != 0 {
 		return GatewayConfig{}, fmt.Errorf("rtp.port_start must be even when rtp.even_ports=true (RTP even, RTCP = RTP+1), got %d", cfg.RTP.PortStart)
 	}
 	if v := cfg.Session.ReuseWaitMs; v < 1 || v > 60000 {
 		return GatewayConfig{}, fmt.Errorf("session.reuse_wait_ms must be 1..60000, got %d", v)
+	}
+	if v := cfg.Video.SampleBurst; cfg.Video.Enabled && (v < 1 || v > 8) {
+		return GatewayConfig{}, fmt.Errorf("video.sample_burst must be 1..8, got %d", v)
 	}
 	if cfg.PCAP.Enabled {
 		if err := cfg.ToPCAPConfig().ValidateRing(); err != nil {
@@ -622,6 +681,7 @@ func (c GatewayConfig) ToCoordinatorConfig() coordinator.Config {
 		CallbackRetry:        c.Callback.MaxRetry,
 		CallbackRetryBackoff: time.Duration(c.Callback.RetryBackoffMs) * time.Millisecond,
 		GestureKeywords:      c.Callback.GestureKeywords,
+		CallbackHTTPLog:      c.Log.VideoResults.toHTTPLog(),
 		PCMDumpDir:           c.Audio.PCMDumpDir,
 		SessionReuseWait:     time.Duration(c.Session.ReuseWaitMs) * time.Millisecond,
 
@@ -634,6 +694,9 @@ func (c GatewayConfig) ToCoordinatorConfig() coordinator.Config {
 		GestureEnabled:   c.gestureInUse(), GestureFPS: c.Video.Gesture.InferFPS,
 		GestureMaxDimension: c.Video.Gesture.MaxDimension, GestureMaxHands: c.Video.Gesture.MaxHands, GestureQueueSize: c.Video.Gesture.FrameQueueSize,
 		VideoEngine: c.Video.AI.EngineTarget != "", VideoSourceMaxDimension: c.Video.AI.SourceMaxDimension,
+		VideoDisableFrameBoundaryInference: !c.Video.RTPCompat.InferFrameBoundary,
+		VideoDisableArrivalTimestamps:      !c.Video.RTPCompat.ArrivalTimestamp,
+		VideoSampleBurst:                   c.Video.SampleBurst,
 
 		VideoServiceProfiles: c.videoServiceProfiles(),
 	}
@@ -656,6 +719,7 @@ func (c GatewayConfig) ToVideoAIConfig() ai.Config {
 		StreamTimeout:    time.Duration(c.Video.AI.StreamTimeoutSec) * time.Second,
 		MaxRetries:       c.Video.AI.MaxRetry,
 		RetryBackoff:     time.Duration(c.Video.AI.RetryBackoffMs) * time.Millisecond,
+		ResultLogEveryN:  c.Log.VideoResults.EveryN,
 	}
 	if c.Video.AI.EngineTarget != "" {
 		cfg.StreamTimeout = 0

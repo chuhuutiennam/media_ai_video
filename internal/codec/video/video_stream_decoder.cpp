@@ -5,7 +5,8 @@
 
 VideoStreamDecoder::VideoStreamDecoder(const VideoDecoderConfig& config)
     : config_(config)
-    , parser_(config.max_nalu_size, config.max_access_unit_size)
+    , parser_(config.max_nalu_size, config.max_access_unit_size,
+              config.disable_au_boundary_inference == 0)
 {}
 
 VideoStreamDecoder::~VideoStreamDecoder() {
@@ -105,6 +106,7 @@ VideoDecoderStats VideoStreamDecoder::GetStats() const {
     s.wait_idr_drops    = parser_.WaitIdrDrops();
     s.wait_idr_episodes = parser_.WaitIdrEpisodes();
     s.waiting_for_idr   = parser_.WaitingForIdr() ? 1 : 0;
+    s.inferred_au_boundaries = parser_.InferredAuBoundaries();
     return s;
 }
 

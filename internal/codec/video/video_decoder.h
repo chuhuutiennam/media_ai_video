@@ -61,6 +61,10 @@ typedef struct {
     int    max_height;
     int    max_ready_frames;
     /* Mất gói luôn bỏ mọi slice tới IDR kế tiếp (không có cờ tắt). */
+    /* 0 (mặc định): ngoài marker / timestamp đổi, đóng access unit khi slice đầu picture mới
+       (first_mb_in_slice = 0) tới sau slice của AU hiện tại — cho nguồn không bật marker và giữ nguyên
+       RTP timestamp (MF); tắt từ gói marker đầu tiên của luồng. Khác 0: chỉ theo RFC 6184. */
+    int    disable_au_boundary_inference;
 } VideoDecoderConfig;
 
 typedef struct {
@@ -79,6 +83,7 @@ typedef struct {
     uint64_t wait_idr_episodes;      /* số lần bắt đầu chờ IDR do mất gói/AU hỏng (không tính đầu stream) */
     int      waiting_for_idr;        /* 1 = đang chờ IDR (kể cả đầu stream) */
     uint64_t oversize_frames;        /* frame bị bỏ vì vượt max_width/max_height (không tính vào decode_errors) */
+    uint64_t inferred_au_boundaries; /* AU đóng theo slice header vì nguồn không bật marker, timestamp không đổi */
 } VideoDecoderStats;
 
 VideoDecoderHandle video_decoder_create(void);

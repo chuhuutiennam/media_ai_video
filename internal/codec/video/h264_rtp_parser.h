@@ -16,9 +16,14 @@ enum class ParseStatus {
 
 class H264RtpParser {
 public:
+    // infer_au_boundary: ngoài marker / timestamp đổi (RFC 6184), còn đóng AU khi slice mở đầu picture
+    // mới (first_mb_in_slice = 0) tới sau slice của AU hiện tại — cho nguồn không bật marker và giữ
+    // nguyên RTP timestamp (MF). Chỉ áp dụng tới khi luồng gửi gói marker đầu tiên: luồng có marker
+    // ráp AU đúng như RFC 6184.
     explicit H264RtpParser(
         size_t max_nalu_size        = 2 * 1024 * 1024,
-        size_t max_access_unit_size = 8 * 1024 * 1024);
+        size_t max_access_unit_size = 8 * 1024 * 1024,
+        bool   infer_au_boundary    = true);
 
     ParseStatus Push(
         uint16_t       sequence,
@@ -45,8 +50,17 @@ public:
     uint64_t WaitIdrEpisodes() const { return wait_idr_episodes_; }
     // WaitingForIdr: đang bỏ mọi slice cho tới IDR (kể cả lúc đầu stream).
     bool     WaitingForIdr() const { return wait_for_idr_; }
+    // InferredAuBoundaries: số AU đưa ra decoder nhờ đóng theo slice header (không có marker /
+    // timestamp đổi), không tính AU rỗng (slice bị bỏ khi chờ IDR).
+    uint64_t InferredAuBoundaries() const { return inferred_au_boundaries_; }
 
 private:
+    bool        InferenceActive() const { return infer_au_boundary_ && !marker_seen_; }
+    void        AddNAL(uint32_t ts, const uint8_t* nalu, size_t size);
+    void        BeginSlice(uint32_t ts, uint8_t nal_type, const uint8_t* rest, size_t rest_size);
+    bool        DeferNAL(const uint8_t* nalu, size_t size);
+    void        ClearPending();
+    void        DrainPending();
     void        AppendNAL(const uint8_t* nalu, size_t size);
     void        FlushCurrentAccessUnit();
     void        StartAccessUnit(uint32_t ts);
@@ -62,6 +76,13 @@ private:
 
     size_t max_nalu_size_;
     size_t max_access_unit_size_;
+    bool   infer_au_boundary_;
+
+    // Suy ranh giới AU: tắt từ gói marker đầu tiên. pending_nals_: NAL không phải slice (SEI, SPS,
+    // PPS, AUD, 13–18) tới sau slice của AU hiện tại, chờ slice kế tiếp quyết định thuộc AU nào.
+    bool                              marker_seen_   = false;
+    std::vector<std::vector<uint8_t>> pending_nals_;
+    size_t                            pending_bytes_ = 0;
 
     // FU-A reassembly state
     std::vector<uint8_t> fu_buffer_;
@@ -88,6 +109,7 @@ private:
     uint64_t seq_gaps_          = 0;
     uint64_t wait_idr_drops_    = 0;
     uint64_t wait_idr_episodes_ = 0;
+    uint64_t inferred_au_boundaries_ = 0;
 
     std::vector<H264AccessUnit> ready_aus_;
 };

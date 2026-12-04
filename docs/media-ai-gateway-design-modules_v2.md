@@ -1838,6 +1838,11 @@ log:
   level: "info"    # debug | info | warn | error
   format: "json"
   monitor_interval_sec: 60   # in thống kê định kỳ mỗi N giây; 0 = tắt
+  video_results:             # log Debug kết quả AI video nhận + HTTP/2 gửi MF (docs/giai-phap-log-ket-qua-ai-video.md)
+    every_n: 0               # 0 = tắt; 1 = mọi kết quả; N = kết quả đầu + mỗi N kết quả theo stream
+    http: true               # log request/response HTTP/2 của kết quả được chọn (callback thường)
+    http_body: "compact"     # none | compact | full
+    http_body_max_bytes: 4096
 ```
 
 ---

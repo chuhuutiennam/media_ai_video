@@ -31,6 +31,8 @@ func TestVideoMetrics_LossAndOverflow(t *testing.T) {
 		"media_ai_video_decoder_wait_idr_episodes_total 0",
 		"media_ai_video_decoder_wait_idr_dropped_frames_total 0",
 		"media_ai_video_decoder_wait_idr_ms_total 0",
+		"# TYPE media_ai_video_decoder_inferred_frame_boundaries_total counter",
+		"media_ai_video_decoder_inferred_frame_boundaries_total 0",
 		"# TYPE media_ai_video_decoder_sessions_waiting_idr gauge",
 	} {
 		if !strings.Contains(out, line) {

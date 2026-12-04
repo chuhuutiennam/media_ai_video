@@ -44,6 +44,7 @@ func (s *Server) videoMetricsWrite(w io.Writer) {
 		write("decoder_wait_idr_episodes_total", "counter", "Times a video decoder started waiting for an IDR after packet loss", st.WaitIDREpisodes)
 		write("decoder_wait_idr_dropped_frames_total", "counter", "Complete video access units discarded while waiting for an IDR", st.WaitIDRDroppedFrames)
 		write("decoder_wait_idr_ms_total", "counter", "Milliseconds video decoders waited for an IDR after packet loss (packet arrival time)", st.WaitIDRMsTotal)
+		write("decoder_inferred_frame_boundaries_total", "counter", "Video access units closed at the next frame's first slice because the RTP source sets no marker and keeps the timestamp", st.InferredFrameBoundaries)
 		write("decoder_sessions_waiting_idr", "gauge", "Video sessions waiting for an IDR after packet loss", uint64(s.videoPool.WaitingIDRSessions()))
 	}
 	if s.videoAI != nil {

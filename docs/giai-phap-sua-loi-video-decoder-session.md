@@ -76,7 +76,9 @@ quả; muốn chặn hẳn cần gắn thế hệ session vào `RecognitionResul
   `best_effort_timestamp`, thiếu nữa thì ts AU vừa gửi. Bỏ điều kiện `pts <= 0` (0 là ts hợp lệ).
 - `video_stream_decoder.cpp`: `DrainDecoder()` lấy `rtp_timestamp`, `extended_rtp_timestamp`,
   `timestamp_ms` từ `av_pts` của từng frame.
-- `rtp_timestamp_tracker.cpp`: `ToMilliseconds` trả 0 nếu ts nhỏ hơn mốc (không để trừ unsigned quay vòng).
+- `rtp_timestamp_tracker.cpp`: `ToMilliseconds` trả 0 nếu ts nhỏ hơn mốc (không để trừ unsigned quay vòng),
+  và nếu ts trước gốc vòng 32 bit (Extend giữ giá trị wire, lớn hơn mốc cao nhất) — xem
+  `giai-phap-video-rtp-mf-compat.md` §6.
 
 Frame ra theo thứ tự hiển thị nên timestamp gửi AI tăng dần.
 

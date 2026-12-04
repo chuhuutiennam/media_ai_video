@@ -36,6 +36,10 @@ video:
   infer_fps: 5
   frame_queue_size: 8
   jpeg_quality: 80
+  sample_burst: 2                   # 1..8; lấy mẫu infer_fps/gesture bù tối đa N frame nguồn gửi dồn, xem gateway-video-ims.yaml
+  rtp_compat:                       # nguồn RTP không marker / timestamp không đổi (MF), xem gateway-video-ims.yaml
+    infer_frame_boundary: true
+    arrival_timestamp: true
   default_effect_type: bg_replace
   gesture:
     enabled: true
@@ -59,3 +63,8 @@ video:
         max_streams: 20
 log:
   level: debug
+  video_results:              # log Debug kết quả AI video nhận + HTTP/2 gửi MF (xem gateway-video-ims.yaml)
+    every_n: 0                # 0 = tắt; 1 = mọi kết quả; N = kết quả đầu + mỗi N kết quả
+    http: true
+    http_body: compact        # none | compact | full
+    http_body_max_bytes: 4096

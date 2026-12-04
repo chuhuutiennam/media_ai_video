@@ -31,6 +31,7 @@ type Config struct {
 	CallbackRetry        int           // số lần retry HTTP callback (không kể lần đầu)
 	CallbackRetryBackoff time.Duration
 	GestureKeywords      result.GestureKeywordConfig
+	CallbackHTTPLog      result.HTTPLogConfig       // log.video_results: log Debug HTTP/2 gửi MF cho kết quả có LogTrace
 	PCMDumpDir           string                     // nếu non-empty, ghi decoded PCM vào thư mục này (debug)
 	CallbackClient       *result.CallbackHTTPClient // shared H/2 client; nil = per-sink transport (backward compat)
 	// SessionReuseWait: Start/StartVideo của session dùng lại ID chờ session cũ cùng ID giải phóng
@@ -52,6 +53,10 @@ type Config struct {
 	GestureFPS, GestureMaxDimension, GestureMaxHands, GestureQueueSize int
 	VideoEngine                                                        bool
 	VideoSourceMaxDimension                                            int
+	// video.rtp_compat (đảo nghĩa để giá trị 0 = bật): nguồn RTP không bật marker / giữ nguyên timestamp.
+	VideoDisableFrameBoundaryInference, VideoDisableArrivalTimestamps bool
+	// VideoSampleBurst: video.sample_burst (lấy mẫu bù tối đa N frame nguồn gửi dồn); 0 = mặc định pipeline (2).
+	VideoSampleBurst int
 
 	// VideoServiceProfiles: thông số AI theo dịch vụ (video.services.<tên>.segmentation/gesture), khoá là
 	// tên dịch vụ chữ thường. Dịch vụ không có trong bảng (config cũ, AI Engine, session tạo trực tiếp)
@@ -94,6 +99,7 @@ func DefaultConfig() Config {
 		VideoInferFPS:    5,
 		VideoJPEGQuality: 80,
 		VideoEffectType:  "bg_blur",
+		VideoSampleBurst: pipeline.DefaultSampleBurst,
 	}
 }
 
@@ -382,6 +388,10 @@ func (c *Coordinator) StartVideo(sess *session.Session) error {
 		StreamID:            streamID,
 		EffectType:          effect,
 		DisableSegmentation: gestureOnly,
+
+		DisableFrameBoundaryInference: c.cfg.VideoDisableFrameBoundaryInference,
+		DisableArrivalTimestamps:      c.cfg.VideoDisableArrivalTimestamps,
+		SampleBurst:                   c.cfg.VideoSampleBurst,
 	}
 	var gestureQueue chan pipeline.VideoFrame
 	var gestureStream string
@@ -735,7 +745,7 @@ func (c *Coordinator) newCallbackSink(rawURL string) *result.HTTPCallbackSink {
 	if c.cfg.CallbackRetryBackoff > 0 {
 		sink.RetryBackoff = c.cfg.CallbackRetryBackoff
 	}
-	return sink.WithGestureKeywords(c.cfg.GestureKeywords)
+	return sink.WithGestureKeywords(c.cfg.GestureKeywords).WithHTTPLog(c.cfg.CallbackHTTPLog)
 }
 
 // AggregateJitterStats trả về tổng hợp jitter stats từ tất cả session đang active.
