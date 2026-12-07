@@ -9,6 +9,7 @@ import (
 	"image"
 	"image/jpeg"
 	"io"
+	"log"
 	"math"
 	"net/http"
 	"sync"
@@ -30,11 +31,16 @@ type Config struct {
 	MaxSources, MaxSegmentation, MaxGesture int
 	QueueSize, MaxInflight, JPEGQuality     int
 	OpenTimeout, TaskTimeout, MaxFrameAge   time.Duration
+	// Segmentation worker results with status "error" for the frame just sent are
+	// dropped (not forwarded) until more than this many arrive in a row; then the
+	// task fails as before. 0 = fail on the first such result.
+	MaxConsecutiveFrameErrors int
 }
 
 func DefaultConfig() Config {
 	return Config{MaxSources: 64, MaxSegmentation: 4, MaxGesture: 4, QueueSize: 2, MaxInflight: 4,
-		JPEGQuality: 80, OpenTimeout: 5 * time.Second, TaskTimeout: 5 * time.Second, MaxFrameAge: 500 * time.Millisecond}
+		JPEGQuality: 80, OpenTimeout: 5 * time.Second, TaskTimeout: 5 * time.Second, MaxFrameAge: 500 * time.Millisecond,
+		MaxConsecutiveFrameErrors: 10}
 }
 
 type Engine struct {
@@ -44,13 +50,13 @@ type Engine struct {
 	sources                                               map[string]bool
 	active                                                map[string]int
 	frames, dropped, resultDrops, masks, gestures, errors atomic.Uint64
-	segFrames, gestureFrames                              atomic.Uint64
+	segFrames, gestureFrames, workerFrameErrors           atomic.Uint64
 }
 
 func New(cfg Config) (*Engine, error) {
 	if cfg.MaxSources < 1 || cfg.MaxSegmentation < 1 || cfg.MaxGesture < 1 || cfg.QueueSize < 1 || cfg.QueueSize > 32 ||
 		cfg.MaxInflight < 1 || cfg.MaxInflight > 64 || cfg.JPEGQuality < 1 || cfg.JPEGQuality > 100 ||
-		cfg.OpenTimeout <= 0 || cfg.TaskTimeout <= 0 || cfg.MaxFrameAge <= 0 {
+		cfg.OpenTimeout <= 0 || cfg.TaskTimeout <= 0 || cfg.MaxFrameAge <= 0 || cfg.MaxConsecutiveFrameErrors < 0 {
 		return nil, fmt.Errorf("invalid video engine limits")
 	}
 	e := &Engine{cfg: cfg, conns: make(map[string]*grpc.ClientConn), sources: make(map[string]bool), active: make(map[string]int)}
@@ -93,7 +99,8 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	for name, value := range map[string]uint64{"sources_active": uint64(sources), "segmentation_active": uint64(seg),
 		"gesture_active": uint64(gesture), "source_frames_total": e.frames.Load(), "task_frames_dropped_total": e.dropped.Load(),
 		"result_drops_total": e.resultDrops.Load(), "mask_results_total": e.masks.Load(), "gesture_results_total": e.gestures.Load(),
-		"task_errors_total": e.errors.Load(), "segmentation_frames_total": e.segFrames.Load(), "gesture_frames_total": e.gestureFrames.Load()} {
+		"task_errors_total": e.errors.Load(), "segmentation_frames_total": e.segFrames.Load(), "gesture_frames_total": e.gestureFrames.Load(),
+		"worker_frame_errors_total": e.workerFrameErrors.Load()} {
 		fmt.Fprintf(w, "video_engine_%s %d\n", name, value)
 	}
 }
@@ -429,6 +436,8 @@ func (e *Engine) receive(ctx context.Context, stream grpc.ServerStream, o *pb.So
 
 func (e *Engine) runTask(t *task, o *pb.SourceOpen) error {
 	var seq uint64
+	frameErrors := 0 // consecutive per-frame segmentation errors
+	frameErrorLogged := false
 	for {
 		select {
 		case <-t.ctx.Done():
@@ -460,9 +469,25 @@ func (e *Engine) runTask(t *task, o *pb.SourceOpen) error {
 			}
 			if t.service == "segmentation" {
 				m := result.GetMask()
+				if m != nil && m.FrameId == f.FrameId && m.RtpTimestamp == f.RtpTimestamp && m.Status == "error" {
+					// The worker could not segment this frame but keeps its stream in step.
+					// RTPGW rejects non-ok masks, so drop the result instead of the whole task.
+					e.workerFrameErrors.Add(1)
+					frameErrors++
+					if frameErrors > e.cfg.MaxConsecutiveFrameErrors {
+						return fmt.Errorf("invalid worker mask: %d consecutive frame errors, last: %q", frameErrors, m.ErrorMessage)
+					}
+					if !frameErrorLogged { // first per task; later ones only count in the metric
+						frameErrorLogged = true
+						log.Printf("video engine: session=%s stream=%s frame=%d segmentation result dropped: %q",
+							o.SessionId, o.StreamId, m.FrameId, m.ErrorMessage)
+					}
+					continue
+				}
 				if m == nil || m.FrameId != f.FrameId || m.RtpTimestamp != f.RtpTimestamp || m.Status != "ok" || m.MaskWidth != int32(f.Width) || m.MaskHeight != int32(f.Height) {
 					return fmt.Errorf("invalid worker mask")
 				}
+				frameErrors = 0
 				e.masks.Add(1)
 				e.segFrames.Add(1)
 			} else {

@@ -830,6 +830,15 @@ session/stream/media epoch và input profile. Engine trả `opened.max_inflight`
 phải inference hoàn tất. `result` là kết quả độc lập từng task, không đợi đủ hai
 kết quả cùng frame. `task_status` báo lỗi task và không biến thành callback MF.
 
+Lỗi từng frame của segmentation (2026-12-07): worker mediapipe trả
+`mask.status="error"` cho frame không xử lý được rồi giữ stream. Engine bỏ kết quả
+đó, không gửi lên RTPGW (RTPGW coi mask khác `ok` là lỗi), không tăng `seq` và đếm
+`video_engine_worker_frame_errors_total`; log lần đầu mỗi task. Quá
+`--max-consecutive-frame-errors` (mặc định 10, `0` = fail ngay như trước) lỗi liên
+tiếp thì task `failed`; kết quả `ok` đặt lại bộ đếm. Mask lệch `frame_id`/
+`rtp_timestamp` hoặc status khác `ok`/`error` vẫn làm task `failed` ngay. Gesture
+chưa áp dụng cơ chế này.
+
 Hai mode có cùng kiểu kết quả sau khi vào pipeline RTPGW, nhưng accounting
 input khác nhau: Engine nhận một JPEG nguồn có thể tạo nhiều task result;
 direct-worker gửi JPEG được sample/resize riêng từng task. Không cấu hình đồng
