@@ -1,10 +1,14 @@
 package video
 
-// Tái hiện đầu vào MF thật (trace server 2026-12-03, data/trace/ingress-20261203-152510-0001.pcap):
-// MF gửi RTP H.264 với timestamp luôn 0 và không bật marker ở gói nào (FU-A, mỗi frame một slice,
-// SPS/PPS trước mỗi IDR). h264_rtp_parser.cpp chỉ đóng access unit khi có marker hoặc timestamp đổi,
-// nên với luồng này không AU nào được giải mã. Các test ghi hành vi mong muốn: mỗi frame vẫn được
-// giải mã; frame cuối chưa có frame sau để đóng thì được phép thiếu.
+// Tái hiện đầu vào MF thật, hai trace server:
+//   - 2026-12-03 (data/trace/ingress-20261203-152510-0001.pcap): RTP H.264 timestamp luôn 0, không bật marker ở
+//     gói nào (FU-A, mỗi frame một slice, SPS/PPS trước mỗi IDR). Chỉ đóng access unit theo marker / timestamp đổi
+//     thì không AU nào được giải mã: parser suy ranh giới AU từ slice header (rtp_compat.infer_frame_boundary,
+//     Config.DisableAUBoundaryInference).
+//   - 2026-12-08 (data/trace/20261208083732_trace/): timestamp, marker đúng, nhưng gói SPS, PPS đứng riêng cũng bật
+//     marker — mỗi AU chỉ có SPS/PPS làm libavcodec báo "no frame!": parser ghép chúng vào frame sau
+//     (rtp_compat.merge_parameter_sets, Config.DisableParamSetMerge).
+// Các test ghi hành vi mong muốn: mỗi frame được giải mã; frame cuối chưa có frame sau để đóng thì được phép thiếu.
 
 import (
 	"context"
@@ -19,12 +23,26 @@ import (
 	"media-ai-gateway/internal/debug/rtpcapture"
 )
 
-// mfTracePath: trace thật, không nằm trong repo. MF_TRACE_PCAP ghi đè đường dẫn mặc định.
-func mfTracePath() string {
+// mfTrace: một trace MF thật. wantMerges: trace có AU chỉ gồm SPS/PPS (marker trên gói SPS, PPS) — bật ghép thì
+// phải có lần ghép, để test không âm thầm thôi kiểm việc ghép nếu file trace bị thay.
+type mfTrace struct {
+	path       string
+	wantMerges bool
+}
+
+// mfTraces: trace thật, không nằm trong repo (data/ trong .gitignore; thiếu thì bỏ qua). Mặc định cả hai trace MF:
+// 2026-12-03 (RTP timestamp 0, không marker) và 2026-12-08 (marker cả trên gói SPS/PPS). MF_TRACE_PCAP thay bằng một
+// trace. strict: trace mặc định — đã biết decode_errors 0 và kết quả khi tắt ghép; trace qua MF_TRACE_PCAP có thể
+// hỏng thật nên chỉ ghi log.
+func mfTraces() (traces []mfTrace, strict bool) {
 	if p := os.Getenv("MF_TRACE_PCAP"); p != "" {
-		return p
+		return []mfTrace{{path: p}}, false
 	}
-	return filepath.Join("..", "..", "..", "data", "trace", "ingress-20261203-152510-0001.pcap")
+	dir := filepath.Join("..", "..", "..", "data", "trace")
+	return []mfTrace{
+		{path: filepath.Join(dir, "ingress-20261203-152510-0001.pcap")},
+		{path: filepath.Join(dir, "20261208083732_trace", "ingress-20261207-173844-0001.pcap"), wantMerges: true},
+	}, true
 }
 
 // pushDrain đẩy một gói rồi rút mọi frame sẵn sàng, như sessionVideoPipeline.push.
@@ -134,14 +152,175 @@ func TestDecoder_MarkerStreamNoInference(t *testing.T) {
 	}
 }
 
+// MF (trace server 2026-12-08) gửi RTP timestamp theo frame và marker ở gói cuối mỗi frame, nhưng gói SPS và
+// PPS đứng riêng trước mỗi IDR cũng bật marker. Mỗi gói đó thành một AU không có slice: libavcodec in
+// "no frame!" và decode_errors tăng (2 mỗi IDR, trừ cặp đầu luồng chỉ vào cache). Mặc định ghép chúng vào AU
+// IDR: 0 lỗi, đủ frame; tắt ghép (DisableParamSetMerge) ra đúng số lỗi như trên server.
+func TestDecoder_MarkerOnParamSets(t *testing.T) {
+	data := encodeAnnexB(t, 320, 240, 15, 3, "") // -g 15, 3 giây: 3 IDR, SPS/PPS trước mỗi IDR
+	type pkt struct {
+		ts     uint32
+		marker bool
+		nal    []byte
+	}
+	var pkts []pkt
+	slices, idrs, ts := 0, 0, uint32(0)
+	for _, n := range splitAnnexBNALUs(data) {
+		switch n[0] & 0x1f {
+		case 5:
+			idrs++
+			fallthrough
+		case 1: // mỗi frame một slice (-threads 1): marker ở gói cuối frame, frame sau ts mới
+			pkts = append(pkts, pkt{ts, true, n})
+			slices++
+			ts += 6000
+		case 7, 8: // như MF: marker trên gói SPS / PPS, ts của IDR sau
+			pkts = append(pkts, pkt{ts, true, n})
+		default:
+			pkts = append(pkts, pkt{ts, false, n})
+		}
+	}
+	if idrs < 2 {
+		t.Fatalf("fixture: %d IDR, muốn >= 2", idrs)
+	}
+	run := func(cfg Config) ([]*Frame, Stats) {
+		dec, err := NewDecoder(cfg)
+		if err != nil {
+			t.Fatalf("NewDecoder: %v", err)
+		}
+		defer dec.Close()
+		var frames []*Frame
+		for i, p := range pkts {
+			frames = append(frames, pushDrain(t, dec, uint16(i+1), p.ts, p.marker, p.nal)...)
+		}
+		return frames, dec.Stats()
+	}
+	frames, st := run(Config{})
+	offFrames, off := run(Config{DisableParamSetMerge: true})
+	t.Logf("%d slice, %d IDR; ghép: %d frame, au=%d decode_errors=%d; tắt ghép: %d frame, au=%d decode_errors=%d",
+		slices, idrs, len(frames), st.AccessUnitsCompleted, st.DecodeErrors, len(offFrames), off.AccessUnitsCompleted, off.DecodeErrors)
+	if len(frames) != slices || st.DecodeErrors != 0 || st.AccessUnitsCompleted != uint64(slices) || st.IDRFrames != uint64(idrs) ||
+		st.ParamSetMerges != uint64(2*(idrs-1)) || off.ParamSetMerges != 0 {
+		t.Fatalf("ghép NAL tham số: muốn %d frame, %d AU, %d IDR, 0 lỗi; được %d frame, stats=%+v", slices, slices, idrs, len(frames), st)
+	}
+	for _, f := range frames {
+		if f.Width != 320 || f.Height != 240 {
+			t.Fatalf("frame %dx%d, muốn 320x240", f.Width, f.Height)
+		}
+	}
+	if want := uint64(2 * (idrs - 1)); off.DecodeErrors != want || len(offFrames) != slices {
+		t.Fatalf("tắt ghép: muốn %d lỗi decode (AU chỉ SPS / chỉ PPS), %d frame; được %d lỗi, %d frame",
+			want, slices, off.DecodeErrors, len(offFrames))
+	}
+}
+
+// multiPPSStream: luồng x264 (slice dùng PPS 0, -g 15, 3 IDR) có marker trên SPS/PPS như MF, sau mỗi PPS 0 thêm gói
+// PPS id 1 có marker. idrAt: chỉ số gói IDR.
+func multiPPSStream(t *testing.T) (in []rtpIn, idrAt []int, slices int) {
+	data := encodeAnnexB(t, 320, 240, 15, 3, "")
+	ts := uint32(0)
+	for _, n := range splitAnnexBNALUs(data) {
+		switch n[0] & 0x1f {
+		case 5:
+			idrAt = append(idrAt, len(in))
+			fallthrough
+		case 1:
+			in = append(in, rtpIn{ts, true, n})
+			slices++
+			ts += 6000
+		case 7:
+			in = append(in, rtpIn{ts, true, n})
+		case 8:
+			in = append(in, rtpIn{ts, true, n}, rtpIn{ts, true, nalPPS1})
+		default:
+			in = append(in, rtpIn{ts, false, n})
+		}
+	}
+	if len(idrAt) < 3 {
+		t.Fatalf("fixture: %d IDR, muốn >= 3", len(idrAt))
+	}
+	return in, idrAt, slices
+}
+
+// decodeRTPIn giải mã các gói; gap ≥ 0: sequence RTP nhảy 1 trước gói gap (mất một gói, không mất dữ liệu).
+func decodeRTPIn(t *testing.T, cfg Config, in []rtpIn, gap int) (int, Stats) {
+	t.Helper()
+	dec, err := NewDecoder(cfg)
+	if err != nil {
+		t.Fatalf("NewDecoder: %v", err)
+	}
+	defer dec.Close()
+	frames, seq := 0, uint16(1)
+	for i, p := range in {
+		if i == gap {
+			seq++
+		}
+		frames += len(pushDrain(t, dec, seq, p.ts, p.marker, p.payload))
+		seq++
+	}
+	return frames, dec.Stats()
+}
+
+// firstGOPSlices: số slice từ IDR đầu tới trước IDR thứ hai.
+func firstGOPSlices(in []rtpIn, idrAt []int) int {
+	n := 0
+	for _, p := range in[idrAt[0]:idrAt[1]] {
+		if t := p.payload[0] & 0x1f; t == 1 || t == 5 {
+			n++
+		}
+	}
+	return n
+}
+
+// Review lượt 2 F1 + lượt 3 R1: nguồn dùng nhiều PPS id. Ghép phải đưa đủ PPS 0 và PPS 1 cho decoder (lượt 2:
+// ghép chỉ PPS cuối → 0/45 frame); cache theo id nên IDR đầu cũng nhận đủ. Tắt ghép = như trước (lượt 4 N5):
+// cache 1 bản, IDR đầu chỉ có PPS 1, mất GOP đầu (30/45).
+func TestDecoder_MarkerOnParamSetsMultiplePPS(t *testing.T) {
+	in, idrAt, slices := multiPPSStream(t)
+	on, st := decodeRTPIn(t, Config{}, in, -1)
+	offFrames, off := decodeRTPIn(t, Config{DisableParamSetMerge: true}, in, -1)
+	t.Logf("%d slice, %d IDR; ghép: %d frame, decode_errors=%d, merges=%d; tắt ghép: %d frame, decode_errors=%d",
+		slices, len(idrAt), on, st.DecodeErrors, st.ParamSetMerges, offFrames, off.DecodeErrors)
+	if wantOff := slices - firstGOPSlices(in, idrAt); on != slices || st.DecodeErrors != 0 || offFrames != wantOff {
+		t.Fatalf("ghép %d frame / %d lỗi, tắt ghép %d frame: muốn %d frame / 0 lỗi, tắt ghép %d frame",
+			on, st.DecodeErrors, offFrames, slices, wantOff)
+	}
+}
+
+// Review lượt 3 (R1): mất gói ngay sau các AU SPS, PPS 0, PPS 1 (đã ghép, chưa tới decoder) và trước IDR 2. Bản
+// lượt 2 xoá phần giữ khi mất gói, IDR 2 chỉ được ghép SPS + PPS 1 (cache 1 bản): ghép 15/45 frame, tắt 30/45.
+// Tắt ghép = như trước (lượt 4 N5): mất GOP đầu; PPS 0 trước IDR 2 đã tới decoder riêng nên GOP 2 giải mã.
+func TestDecoder_MultiplePPSLossBeforeIDR(t *testing.T) {
+	in, idrAt, slices := multiPPSStream(t)
+	on, st := decodeRTPIn(t, Config{}, in, idrAt[1])
+	offFrames, off := decodeRTPIn(t, Config{DisableParamSetMerge: true}, in, idrAt[1])
+	t.Logf("mất gói trước IDR 2: ghép %d frame (decode_errors %d, wait_idr %d); tắt ghép %d frame (decode_errors %d)",
+		on, st.DecodeErrors, st.WaitIDREpisodes, offFrames, off.DecodeErrors)
+	if wantOff := slices - firstGOPSlices(in, idrAt); on != slices || offFrames != wantOff || st.WaitIDREpisodes != 1 {
+		t.Fatalf("muốn %d frame (ghép), %d (tắt ghép), 1 đợt chờ IDR; ghép %d, tắt %d, stats=%+v",
+			slices, wantOff, on, offFrames, st)
+	}
+}
+
 // Trace thật từ server: đẩy từng gói của mỗi luồng H.264 qua decoder như gateway (listener bỏ gói không
 // payload; capture trên interface thật không có gói trùng nhưng vẫn bỏ cho chắc).
 func TestDecoder_MFTraceReplay(t *testing.T) {
-	path := mfTracePath()
-	if _, err := os.Stat(path); err != nil {
-		t.Skipf("không có trace MF (%v); đặt MF_TRACE_PCAP", err)
+	traces, strict := mfTraces()
+	for _, tr := range traces {
+		t.Run(filepath.Base(tr.path), func(t *testing.T) { replayMFTrace(t, tr, strict) })
 	}
-	c, err := rtpcapture.Read([]string{path}, rtpcapture.Options{})
+}
+
+func replayMFTrace(t *testing.T, tr mfTrace, strict bool) {
+	if _, err := os.Stat(tr.path); err != nil {
+		if strict {
+			t.Skipf("không có trace MF (%v). Trace 12-08 nằm trong data/trace/20261208083732_trace.tar.gz (tar không "+
+				"nén): mkdir -p data/trace/20261208083732_trace && tar -xf data/trace/20261208083732_trace.tar.gz "+
+				"-C data/trace/20261208083732_trace. MF_TRACE_PCAP chạy trace khác nhưng chỉ ghi log decode_errors", err)
+		}
+		t.Skipf("không có trace MF_TRACE_PCAP (%v)", err)
+	}
+	c, err := rtpcapture.Read([]string{tr.path}, rtpcapture.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -190,14 +369,51 @@ func TestDecoder_MFTraceReplay(t *testing.T) {
 			}
 			st := dec.Stats()
 			t.Logf("%s ssrc=%d: %d gói, marker %d, RTP timestamp đổi %d lần (gói đầu %d); %d slice, %d từ IDR đầu; "+
-				"giải mã %d frame; stats: au_completed=%d idr=%d decoded=%d decode_errors=%d corrupted_au=%d waiting_idr=%v",
+				"giải mã %d frame; stats: au_completed=%d idr=%d decoded=%d decode_errors=%d param_set_merges=%d corrupted_au=%d waiting_idr=%v",
 				s.Destination, s.SSRC, packets, markers, tsChanges, s.RTPPackets()[0].RTP.Timestamp, slices, fromIDR,
-				len(frames), st.AccessUnitsCompleted, st.IDRFrames, st.DecodedFrames, st.DecodeErrors, st.CorruptedAccessUnits, st.WaitingForIDR)
+				len(frames), st.AccessUnitsCompleted, st.IDRFrames, st.DecodedFrames, st.DecodeErrors, st.ParamSetMerges,
+				st.CorruptedAccessUnits, st.WaitingForIDR)
 			if want := fromIDR - 1; len(frames) < want {
 				t.Errorf("giải mã %d frame, muốn >= %d (slice từ IDR đầu, trừ frame cuối chưa đóng)", len(frames), want)
 			}
+			if !strict {
+				return
+			}
+			// Trace 2026-12-08: AU chỉ có SPS / PPS (marker trên gói SPS, PPS) từng cho decode_errors > 0.
+			if st.DecodeErrors != 0 {
+				t.Errorf("decode_errors %d, muốn 0", st.DecodeErrors)
+			}
+			if tr.wantMerges && st.ParamSetMerges == 0 {
+				t.Errorf("param_set_merges 0: trace này có AU chỉ gồm SPS/PPS, bật ghép phải ghép")
+			}
+			// Tắt ghép = như trước khi có tính năng (review lượt 5 M1): cùng số frame; mỗi AU chỉ SPS/PPS lại ra
+			// decoder riêng, mỗi AU một lỗi decode.
+			offFrames, off := decodeTraceStream(t, s, Config{DisableParamSetMerge: true})
+			t.Logf("tắt ghép: %d frame, decode_errors=%d", offFrames, off.DecodeErrors)
+			if offFrames != len(frames) || off.DecodeErrors != st.ParamSetMerges {
+				t.Errorf("tắt ghép %d frame / %d lỗi decode, muốn %d frame / %d (= param_set_merges khi bật)",
+					offFrames, off.DecodeErrors, len(frames), st.ParamSetMerges)
+			}
 		})
 	}
+}
+
+// decodeTraceStream giải mã một luồng trace với cfg như replayMFTrace; trả số frame và stats.
+func decodeTraceStream(t *testing.T, s *rtpcapture.Stream, cfg Config) (int, Stats) {
+	t.Helper()
+	dec, err := NewDecoder(cfg)
+	if err != nil {
+		t.Fatalf("NewDecoder: %v", err)
+	}
+	defer dec.Close()
+	frames := 0
+	for _, p := range s.RTPPackets() {
+		if p.Duplicate || len(p.RTP.Payload) == 0 {
+			continue
+		}
+		frames += len(pushDrain(t, dec, p.RTP.SequenceNumber, p.RTP.Timestamp, p.RTP.Marker, p.RTP.Payload))
+	}
+	return frames, dec.Stats()
 }
 
 // encodeAnnexB encode testsrc2 bằng x264 Baseline (-threads 1, SPS/PPS trước mỗi IDR) và trả elementary

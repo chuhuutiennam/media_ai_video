@@ -56,7 +56,9 @@ typedef struct {
 
 typedef struct {
     size_t max_nalu_size;
-    size_t max_access_unit_size;
+    size_t max_access_unit_size; /* byte NAL nguồn của một AU; bật ghép SPS/PPS: SPS/PPS ghép từ cache không tính
+                                    (AU ra decoder có thể lớn hơn tới cỡ cache), cache theo id giới hạn riêng ≤ giá
+                                    trị này; disable_param_set_merge: SPS + PPS ghép vào IDR tính vào, như trước */
     int    max_width;            /* giới hạn theo khung, không phân biệt ngang/dọc; vượt → bỏ frame, đếm oversize_frames */
     int    max_height;
     int    max_ready_frames;
@@ -65,6 +67,11 @@ typedef struct {
        (first_mb_in_slice = 0) tới sau slice của AU hiện tại — cho nguồn không bật marker và giữ nguyên
        RTP timestamp (MF); tắt từ gói marker đầu tiên của luồng. Khác 0: chỉ theo RFC 6184. */
     int    disable_au_boundary_inference;
+    /* 0 (mặc định): AU không có slice, chỉ gồm SPS/PPS (MF bật marker trên gói SPS, PPS đứng riêng) không ra
+       decoder riêng; mọi SPS/PPS trong cache theo id (gồm của nó) đứng đầu AU kế tiếp có NAL khác AUD (sau AUD
+       nếu có). AU còn NAL khác (AUD, SEI, end of sequence…) ra decoder như cũ. Khác 0: như trước khi có tính năng,
+       kể cả khi hết chờ IDR (IDR chỉ được ghép SPS + PPS cuối cùng). */
+    int    disable_param_set_merge;
 } VideoDecoderConfig;
 
 typedef struct {
@@ -84,6 +91,7 @@ typedef struct {
     int      waiting_for_idr;        /* 1 = đang chờ IDR (kể cả đầu stream) */
     uint64_t oversize_frames;        /* frame bị bỏ vì vượt max_width/max_height (không tính vào decode_errors) */
     uint64_t inferred_au_boundaries; /* AU đóng theo slice header vì nguồn không bật marker, timestamp không đổi */
+    uint64_t param_set_merges;       /* AU chỉ có SPS/PPS (không slice) không đưa riêng ra decoder: ghép vào AU sau */
 } VideoDecoderStats;
 
 VideoDecoderHandle video_decoder_create(void);

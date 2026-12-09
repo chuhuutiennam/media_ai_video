@@ -20,6 +20,7 @@ static VideoDecoderConfig MakeConfig(const VideoDecoderConfig* c) {
         if (c->max_height > 0) cfg.max_height = c->max_height;
         if (c->max_ready_frames > 0) cfg.max_ready_frames = c->max_ready_frames;
         cfg.disable_au_boundary_inference = c->disable_au_boundary_inference != 0;
+        cfg.disable_param_set_merge = c->disable_param_set_merge != 0;
     }
     return cfg;
 }

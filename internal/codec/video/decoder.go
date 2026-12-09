@@ -96,6 +96,7 @@ type Stats struct {
 	WaitingForIDR        bool   // đang chờ IDR (kể cả đầu stream)
 	OversizeFrames       uint64 // frame bị bỏ vì vượt MaxWidth/MaxHeight (không tính vào DecodeErrors)
 	InferredAUBoundaries uint64 // AU đóng theo slice header vì nguồn không bật marker, timestamp không đổi
+	ParamSetMerges       uint64 // AU chỉ có SPS/PPS (không slice) không đưa riêng ra decoder: ghép vào AU sau
 }
 
 // Config khớp VideoDecoderConfig. Numeric fields set to zero retain C++
@@ -103,6 +104,10 @@ type Stats struct {
 // Mất gói luôn bỏ mọi slice tới IDR kế tiếp (không có cờ tắt).
 // MaxWidth/MaxHeight là khung giới hạn không phân biệt ngang/dọc (cạnh dài ≤ cạnh dài
 // giới hạn, cạnh ngắn ≤ cạnh ngắn giới hạn); frame vượt bị bỏ, đếm ở Stats.OversizeFrames.
+// MaxAccessUnitSize: giới hạn byte của NAL nguồn trong một access unit, vượt thì bỏ AU và chờ IDR. Bật ghép
+// SPS/PPS (mặc định): SPS/PPS parser ghép từ cache (đầu IDR khi hết chờ IDR, AU sau AU chỉ có SPS/PPS) không
+// tính, nên AU đưa decoder có thể lớn hơn tới cỡ cache; cache SPS/PPS (theo id) giới hạn riêng tổng ≤
+// MaxAccessUnitSize. DisableParamSetMerge: SPS + PPS ghép vào IDR tính vào giới hạn, như trước.
 type Config struct {
 	MaxNALUSize         int
 	MaxAccessUnitSize   int
@@ -113,6 +118,13 @@ type Config struct {
 	// bật marker và giữ nguyên RTP timestamp. Tắt hẳn cho luồng từ gói marker đầu tiên, nên luồng có
 	// marker ráp AU như RFC 6184.
 	DisableAUBoundaryInference bool
+	// DisableParamSetMerge: AU không có slice, chỉ gồm SPS/PPS (MF bật marker trên gói SPS, PPS đứng riêng) ra
+	// decoder riêng như trước — libavcodec in "no frame!", decode_errors tăng. Mặc định (false) không đưa riêng:
+	// mọi SPS/PPS trong cache theo id (gồm của nó) đứng đầu AU kế tiếp có NAL khác AUD (sau AUD nếu có);
+	// Stats.ParamSetMerges đếm số AU như vậy. AU còn NAL khác (AUD, SEI, end of sequence…) hay có SPS/PPS không
+	// đọc được id ra decoder như cũ. true = như trước khi có tính năng, kể cả khi hết chờ IDR: IDR chỉ được ghép
+	// SPS + PPS cuối cùng (cache theo id chỉ dùng khi bật).
+	DisableParamSetMerge bool
 }
 
 // Decoder là handle Go-facing cho 1 phiên decode video (1 session/stream).
@@ -141,6 +153,7 @@ func NewDecoder(cfg Config) (*Decoder, error) {
 			max_ready_frames:     C.int(cfg.MaxReadyFrames),
 
 			disable_au_boundary_inference: boolToCInt(cfg.DisableAUBoundaryInference),
+			disable_param_set_merge:       boolToCInt(cfg.DisableParamSetMerge),
 		}
 		handle = C.video_decoder_create_with_config(&cCfg)
 	}
@@ -248,6 +261,7 @@ func (d *Decoder) Stats() Stats {
 		WaitingForIDR:        s.waiting_for_idr != 0,
 		OversizeFrames:       uint64(s.oversize_frames),
 		InferredAUBoundaries: uint64(s.inferred_au_boundaries),
+		ParamSetMerges:       uint64(s.param_set_merges),
 	}
 }
 

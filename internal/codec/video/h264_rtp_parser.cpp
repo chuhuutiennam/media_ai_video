@@ -22,10 +22,41 @@ static bool MayPrefixAccessUnit(uint8_t nal_type) {
     return (nal_type >= 6 && nal_type <= 9) || (nal_type >= 13 && nal_type <= 18);
 }
 
-H264RtpParser::H264RtpParser(size_t max_nalu_size, size_t max_access_unit_size, bool infer_au_boundary)
+// ParamSetId đọc id của SPS (seq_parameter_set_id, sau profile_idc, cờ constraint, level_idc) hay PPS
+// (pic_parameter_set_id, đầu payload): ue(v). Byte chống giả start code (00 00 03) không đứng trước id hợp lệ được
+// (cần profile_idc, level_idc bằng 0, hoặc id ≥ 2^16). false: thiếu byte, id ngoài phạm vi (SPS ≤ 31, PPS ≤ 255).
+static bool ParamSetId(const uint8_t* nal, size_t size, uint32_t* id) {
+    const uint8_t type = nal[0] & 0x1F;
+    size_t       bit   = (type == 7 ? 4 : 1) * 8;
+    const size_t end   = size * 8;
+    auto next = [&](uint32_t* b) {
+        if (bit >= end) return false;
+        *b = (nal[bit / 8] >> (7 - bit % 8)) & 1;
+        bit++;
+        return true;
+    };
+    uint32_t b     = 0;
+    int      zeros = 0;
+    for (;;) {
+        if (!next(&b)) return false;
+        if (b) break;
+        if (++zeros > 8) return false; // id ≤ 255 cần ≤ 8 bit 0 đứng đầu
+    }
+    uint32_t value = 0;
+    for (int i = 0; i < zeros; i++) {
+        if (!next(&b)) return false;
+        value = (value << 1) | b;
+    }
+    *id = (1u << zeros) - 1 + value;
+    return *id <= (type == 7 ? 31u : 255u);
+}
+
+H264RtpParser::H264RtpParser(size_t max_nalu_size, size_t max_access_unit_size, bool infer_au_boundary,
+                             bool merge_param_sets)
     : max_nalu_size_(max_nalu_size)
     , max_access_unit_size_(max_access_unit_size)
     , infer_au_boundary_(infer_au_boundary)
+    , merge_param_sets_(merge_param_sets)
 {}
 
 ParseStatus H264RtpParser::Push(
@@ -80,8 +111,10 @@ void H264RtpParser::Reset() {
     current_timestamp_ = 0;
     has_timestamp_     = false;
     current_au_        = H264AccessUnit{};
-    sps_.clear();
-    pps_.clear();
+    param_sets_.clear();
+    param_set_bytes_   = 0;
+    last_sps_.clear();
+    last_pps_.clear();
     wait_for_idr_      = true;
     seq_initialized_   = false;
     next_expected_seq_ = 0;
@@ -90,8 +123,10 @@ void H264RtpParser::Reset() {
     wait_idr_drops_    = 0;
     wait_idr_episodes_ = 0;
     inferred_au_boundaries_ = 0;
+    param_set_merges_       = 0;
     marker_seen_       = false;
     ClearPending();
+    insert_param_sets_ = false;
 }
 
 // AddNAL ghép một NAL đủ (gói đơn hoặc trong STAP-A) vào AU hiện tại; AU đã mở (has_timestamp_).
@@ -127,7 +162,7 @@ void H264RtpParser::DrainPending() {
 
 // DeferNAL giữ NAL không phải slice tới sau slice của AU hiện tại khi đang suy ranh giới AU: slice kế
 // tiếp mới biết nó thuộc AU nào (BeginSlice). Nếu AU hiện tại đóng theo marker / timestamp đổi trước
-// slice đó, NAL đang chờ sang AU sau: không AU nào chỉ có SEI/SPS/PPS. SPS/PPS vẫn ghi cache ngay.
+// slice đó, NAL đang chờ sang AU sau: không AU nào chỉ có SEI/SPS/PPS. SPS/PPS vẫn vào cache ngay.
 // Trả false nếu không giữ (caller ghép ngay).
 bool H264RtpParser::DeferNAL(const uint8_t* nalu, size_t size) {
     uint8_t nal_type = nalu[0] & 0x1F;
@@ -135,8 +170,7 @@ bool H264RtpParser::DeferNAL(const uint8_t* nalu, size_t size) {
         size > max_nalu_size_) {
         return false;
     }
-    if (nal_type == 7) sps_.assign(nalu, nalu + size); // cache cả khi tràn bên dưới: IDR sau dùng SPS mới
-    if (nal_type == 8) pps_.assign(nalu, nalu + size);
+    if (nal_type == 7 || nal_type == 8) StoreParamSet(nalu, size); // cả khi tràn bên dưới: IDR sau dùng bản mới
     if (pending_bytes_ + 4 + size > max_access_unit_size_) { // NAL chờ không giới hạn → AU hỏng, chờ IDR
         MarkCurrentAUCorrupted();
         return true;
@@ -164,8 +198,16 @@ void H264RtpParser::AppendNAL(const uint8_t* nalu, size_t size) {
         return;
     }
 
-    if (is_sps) sps_.assign(nalu, nalu + size);
-    if (is_pps) pps_.assign(nalu, nalu + size);
+    // AU trước chỉ có SPS/PPS (FlushCurrentAccessUnit không đưa ra decoder): mọi SPS/PPS trong cache, lấy trước khi
+    // NAL này cập nhật cache, đứng đầu AU này — sau AUD (AUD phải là NAL đầu AU), trước NAL khác, kể cả SPS/PPS riêng
+    // của AU này (mới hơn, đứng sau nên decoder dùng bản mới). Không chờ IDR ở đây: cờ bị xoá khi chuyển sang chờ IDR
+    // (MarkCurrentAUCorrupted, Reset).
+    if (insert_param_sets_ && has_timestamp_ && nal_type != 9) {
+        insert_param_sets_ = false;
+        AppendCachedParamSets();
+    }
+
+    const bool uncached = (is_sps || is_pps) && !StoreParamSet(nalu, size);
     // AU vừa bị bỏ trong gói này (NAL trước đó làm AU quá lớn): bỏ phần còn lại của gói. Ghép tiếp vào
     // AU đã bỏ thì một slice IDR sẽ làm parser thôi chờ IDR dù chính IDR đó bị xoá ở AU sau.
     if (!has_timestamp_) return;
@@ -178,25 +220,33 @@ void H264RtpParser::AppendNAL(const uint8_t* nalu, size_t size) {
             return;
         }
 
-        // IDR: prepend cached SPS + PPS so decoder can initialize
+        // IDR: ghép SPS/PPS đã nhận để decoder khởi tạo
         wait_for_idr_ = false;
-        if (!sps_.empty()) AppendAnnexB(current_au_.data, sps_.data(), sps_.size());
-        if (!pps_.empty()) AppendAnnexB(current_au_.data, pps_.data(), pps_.size());
+        AppendParamSetsForIDR();
     }
 
-    if (current_au_.data.size() + 4 + size > max_access_unit_size_) {
+    // SPS/PPS ghép từ cache không tính: cache đã giới hạn riêng; tính vào thì IDR sát giới hạn bị bỏ chỉ vì ghép.
+    if (current_au_.data.size() - current_au_.inserted_bytes + 4 + size > max_access_unit_size_) {
         MarkCurrentAUCorrupted();
         return;
     }
 
     if (is_idr) current_au_.key_frame = true;
+    if (!is_sps && !is_pps) current_au_.has_non_param_set = true;
+    if (uncached) current_au_.has_uncached_param_set = true;
     AppendAnnexB(current_au_.data, nalu, size);
 }
 
 void H264RtpParser::FlushCurrentAccessUnit() {
     if (!has_timestamp_) return;
     if (current_au_.wait_idr_dropped) wait_idr_drops_++;
-    if (!current_au_.data.empty() && !current_au_.corrupted) {
+    if (merge_param_sets_ && !current_au_.has_vcl && !current_au_.has_non_param_set &&
+        !current_au_.has_uncached_param_set && !current_au_.data.empty() && !current_au_.corrupted) {
+        // AU không có slice, chỉ SPS/PPS (MF bật marker trên gói SPS, PPS đứng riêng): đưa riêng thì libavcodec
+        // báo "no frame!" và decode_errors tăng. SPS/PPS của nó đã vào cache (AppendNAL): AU sau được ghép cả cache.
+        insert_param_sets_ = true;
+        param_set_merges_++;
+    } else if (!current_au_.data.empty() && !current_au_.corrupted) {
         ready_aus_.push_back(std::move(current_au_));
     }
     current_au_    = H264AccessUnit{};
@@ -211,6 +261,9 @@ void H264RtpParser::StartAccessUnit(uint32_t ts) {
     current_au_.corrupted     = false;
     current_au_.wait_idr_dropped = false;
     current_au_.has_vcl       = false;
+    current_au_.has_non_param_set = false;
+    current_au_.has_uncached_param_set = false;
+    current_au_.inserted_bytes = 0;
     current_au_.data.clear();
     // NAL đang chờ (tới sau slice của AU trước, rồi AU đó đóng theo marker / timestamp đổi / slice đầu
     // picture mới) đứng đầu AU này, trước NAL của chính nó: giữ thứ tự đến, SPS/PPS mới nhất ghép sau cùng.
@@ -226,8 +279,61 @@ void H264RtpParser::MarkCurrentAUCorrupted() {
     current_au_    = H264AccessUnit{};
     has_timestamp_ = false;
     ClearPending();
+    insert_param_sets_ = false; // IDR sau được ghép cả cache SPS/PPS khi hết chờ IDR (AppendNAL)
     if (!wait_for_idr_) wait_idr_episodes_++;
     wait_for_idr_  = true; // DROP_UNTIL_IDR policy (luôn áp dụng)
+}
+
+// StoreParamSet ghi nhớ SPS/PPS vừa nhận: merge_param_sets_ → cache theo id (false nếu không vào được, AU chứa nó
+// ra decoder như cũ); tắt → như trước khi có tính năng, bản cuối cùng mỗi loại.
+bool H264RtpParser::StoreParamSet(const uint8_t* nal, size_t size) {
+    if (merge_param_sets_) return CacheParamSet(nal, size);
+    ((nal[0] & 0x1F) == 7 ? last_sps_ : last_pps_).assign(nal, nal + size);
+    return true;
+}
+
+// AppendParamSetsForIDR ghép SPS/PPS vào đầu IDR khi hết chờ IDR (đầu luồng, sau mất gói): merge_param_sets_ → mọi
+// id trong cache (không tính vào max_access_unit_size); tắt → như trước, SPS + PPS cuối cùng, tính vào giới hạn.
+void H264RtpParser::AppendParamSetsForIDR() {
+    if (merge_param_sets_) {
+        AppendCachedParamSets();
+        return;
+    }
+    if (!last_sps_.empty()) AppendAnnexB(current_au_.data, last_sps_.data(), last_sps_.size());
+    if (!last_pps_.empty()) AppendAnnexB(current_au_.data, last_pps_.data(), last_pps_.size());
+}
+
+// CacheParamSet ghi SPS/PPS vào cache theo (loại, id): cùng id thì thay bản cũ tại chỗ. false — không đọc được id
+// (cụt), hay tổng byte cache vượt max_access_unit_size: không đổi cache (giữ bản tốt trước đó).
+bool H264RtpParser::CacheParamSet(const uint8_t* nal, size_t size) {
+    uint32_t id = 0;
+    if (!ParamSetId(nal, size, &id)) return false;
+    const uint8_t type = nal[0] & 0x1F;
+    for (auto& p : param_sets_) {
+        if (p.nal_type == type && p.id == id) {
+            const size_t total = param_set_bytes_ - p.nal.size() + size;
+            if (total > max_access_unit_size_) return false;
+            param_set_bytes_ = total;
+            p.nal.assign(nal, nal + size);
+            return true;
+        }
+    }
+    if (param_set_bytes_ + size > max_access_unit_size_) return false;
+    param_sets_.push_back(CachedParamSet{type, id, std::vector<uint8_t>(nal, nal + size)});
+    param_set_bytes_ += size;
+    return true;
+}
+
+// AppendCachedParamSets ghép mọi SPS rồi mọi PPS trong cache (PPS tham chiếu SPS; trong mỗi loại theo lần đến đầu
+// của id, không theo thứ tự đến tuyệt đối) vào AU hiện tại; không tính vào max_access_unit_size (inserted_bytes).
+void H264RtpParser::AppendCachedParamSets() {
+    const size_t before = current_au_.data.size();
+    for (uint8_t type : {uint8_t(7), uint8_t(8)}) {
+        for (const auto& p : param_sets_) {
+            if (p.nal_type == type) AppendAnnexB(current_au_.data, p.nal.data(), p.nal.size());
+        }
+    }
+    current_au_.inserted_bytes += current_au_.data.size() - before;
 }
 
 // ── packet type handlers ──────────────────────────────────────────────────────
