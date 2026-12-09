@@ -25,7 +25,10 @@ task override URL lấy từ `mediaResources.tCore.callbackUrls.gesture_recognit
 Tạo resource/callback bằng ctrl-result trước khi phát media.
 
 Gateway đánh dấu event đã gửi sau ACK 2xx; retry 5xx/lỗi mạng theo callback
-config và deadline dispatcher, không retry 4xx trong lần gửi đó. MF lab ghi
+config và deadline dispatcher, không retry 4xx trong lần gửi đó. Với `same_topic_window_ms` > 0 (profile IMS 3000),
+event mới có keyword trùng lần gửi 2xx gần nhất, cách chưa tới cửa sổ (theo
+`timestamp_ms` của snapshot), thì không gửi; keyword khác lần trước gửi ngay
+([giai-phap-keyword-cung-topic.md](giai-phap-keyword-cung-topic.md)). MF lab ghi
 `keyword_received` trước ACK, chống trùng key và chọn effect để log, chưa vẽ
 effect keyword lên MP4. Legacy gesture vẫn dùng snapshot callback riêng.
 

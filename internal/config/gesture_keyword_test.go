@@ -1,6 +1,11 @@
 package config
 
-import "testing"
+import (
+	"fmt"
+	"testing"
+
+	"media-ai-gateway/internal/result"
+)
 
 func TestGestureKeywordConfigDefaultsOverridesAndValidation(t *testing.T) {
 	cfg, err := Load(writeTemp(t, `callback:
@@ -43,5 +48,34 @@ func TestGestureKeywordConfigDefaultsOverridesAndValidation(t *testing.T) {
 	}
 	if profile.ToCoordinatorConfig().CallbackRetryBackoff == 0 {
 		t.Fatal("configured callback retry backoff was not propagated")
+	}
+}
+
+// callback.gesture_keywords.same_topic_window_ms (docs/giai-phap-keyword-cung-topic.md): mặc định code 0 = tắt,
+// profile IMS 3000; nhận 0..60000, ngoài khoảng thì Load báo lỗi (gateway không khởi động).
+func TestGestureKeywordSameTopicWindowConfig(t *testing.T) {
+	if Default().Callback.GestureKeywords.SameTopicWindowMs != 0 || result.DefaultGestureKeywordConfig().SameTopicWindowMs != 0 {
+		t.Fatal("mặc định trong code phải là 0 (tắt)")
+	}
+	profile, err := Load("../../config/gateway-video-ims.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := profile.ToCoordinatorConfig().GestureKeywords.WithDefaults().SameTopicWindowMs; got != 3000 {
+		t.Fatalf("profile IMS same_topic_window_ms = %d, muốn 3000", got)
+	}
+	for _, v := range []int64{0, 2500, 60000} {
+		cfg, err := Load(writeTemp(t, fmt.Sprintf("callback:\n  gesture_keywords:\n    mode: keyword\n    same_topic_window_ms: %d\n", v)))
+		if err != nil {
+			t.Fatalf("same_topic_window_ms %d: %v", v, err)
+		}
+		if got := cfg.ToCoordinatorConfig().GestureKeywords.WithDefaults().SameTopicWindowMs; got != v {
+			t.Fatalf("same_topic_window_ms %d không tới sink: %d", v, got)
+		}
+	}
+	for _, invalid := range []string{"-1", "60001"} {
+		if _, err := Load(writeTemp(t, "callback:\n  gesture_keywords:\n    same_topic_window_ms: "+invalid+"\n")); err == nil {
+			t.Errorf("chấp nhận same_topic_window_ms: %s", invalid)
+		}
 	}
 }

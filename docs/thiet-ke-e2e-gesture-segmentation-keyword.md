@@ -636,6 +636,12 @@ Quy tắc gửi:
 4. Tạo `Idempotency-Key` bằng SHA-256 từ danh tính sự kiện, giữ nguyên qua retry.
 5. Callback gesture dùng FIFO có affinity theo session và HTTP pool riêng. Retry
    đồng bộ trong request giữ thứ tự gửi của session đó.
+6. Cửa sổ cùng topic (`same_topic_window_ms`, mặc định 0 = tắt, profile IMS 3000):
+   event mới có keyword (`topic_label` + `topic_info`) trùng lần gửi 2xx gần nhất,
+   cách chưa tới cửa sổ theo `timestamp_ms` của snapshot, thì không gửi và được ghi
+   nhớ như đã xử lý (log `same_topic_within_window`). Keyword khác lần trước gửi
+   ngay; gửi lỗi không làm mốc. Xem
+   [giai-phap-keyword-cung-topic.md](giai-phap-keyword-cung-topic.md).
 
 Một event xuất hiện ở nhiều snapshot không tạo effect mới ở mỗi frame. Cache
 gateway giới hạn 4096 key theo sink; đây là chống trùng có giới hạn bộ nhớ,

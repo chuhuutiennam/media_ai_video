@@ -443,6 +443,7 @@ dưới đây. CLI chỉ ghi đè cho lần test tương ứng.
 callback:
   gesture_keywords:
     mode: keyword
+    same_topic_window_ms: 3000     # như gateway-video-ims.yaml; 0 = tắt (mặc định code)
     mapping:
       Wave: {topic_label: EMOTION, topic_info: congrat}
       Thumb_Up: {topic_label: EMOTION, topic_info: approve}
@@ -473,6 +474,7 @@ Các tham số dưới `callback.gesture_keywords`:
 | `open_palm_max_gap_ms` | 500 | 1..60000 ms giữa hai mẫu Open Palm |
 | `open_palm_hold_ms` | 200 | 1..60000 ms giữ Open Palm; vẫn cần ít nhất 3 mẫu |
 | `open_palm_min_score` | 0.6 | Số hữu hạn trong khoảng (0, 1] |
+| `same_topic_window_ms` | 0 (tắt) | 0..60000 ms. Keyword trùng lần gửi 2xx gần nhất trong cửa sổ thì không gửi; profile IMS 3000 |
 | `mapping` | Bảng 8 nhãn trên | Key không rỗng/`None`; mỗi topic/info không toàn khoảng trắng, tối đa 128 byte |
 
 Bỏ field để lấy mặc định; đặt `0` cho các giới hạn dương nêu trên bị từ chối
@@ -486,6 +488,16 @@ vẫn có `active_reaction` hợp lệ thì reaction đó tiếp tục được 
 `raw_label` đang là `None` hoặc `stable_label` rỗng. Không có reaction/fallback
 được xác nhận, reaction chưa có mapping hoặc snapshot không có tay thì không
 phát keyword. Gesture dùng FIFO theo session và HTTP/2 pool riêng với mask.
+
+Với `same_topic_window_ms` > 0 (profile IMS 3000), gateway nhớ keyword
+(`topic_label` + `topic_info`) và `timestamp_ms` của lần gửi gần nhất được MF
+trả 2xx. Event mới cùng keyword, cách lần đó chưa tới cửa sổ, thì không gửi. Gateway
+log Info `keyword: skipped` với `reason: same_topic_within_window` (kèm
+`elapsed_ms`, `window_ms`) và ghi nhớ event đó, nên hết cửa sổ cũng không gửi muộn.
+Keyword khác lần gửi trước thì gửi ngay; chuỗi A → B → A gửi đủ. Gửi lỗi (5xx,
+timeout, 4xx) không làm mốc. Thời gian lùi (elapsed âm) coi như đã hết cửa sổ.
+Trên trace thật 2026-12-08, một bàn tay vẫy liên tục giảm từ 4 lần `emoji/wave`
+xuống 2. Chi tiết: [giai-phap-keyword-cung-topic.md](giai-phap-keyword-cung-topic.md).
 
 Body HTTP có đúng hai trường:
 

@@ -32,6 +32,9 @@ type GestureKeywordConfig struct {
 	OpenPalmMaxGapMs int64              `yaml:"open_palm_max_gap_ms"`
 	OpenPalmHoldMs   int64              `yaml:"open_palm_hold_ms"`
 	OpenPalmMinScore float64            `yaml:"open_palm_min_score"`
+	// Cùng keyword (topic_label + topic_info) với lần gửi MF trả 2xx gần nhất, cách chưa tới số ms này
+	// (theo timestamp_ms của snapshot) thì không gửi lại. 0 = tắt. Xem docs/giai-phap-keyword-cung-topic.md.
+	SameTopicWindowMs int64 `yaml:"same_topic_window_ms"`
 }
 
 func DefaultGestureKeywordConfig() GestureKeywordConfig {
@@ -70,6 +73,7 @@ func (c GestureKeywordConfig) WithDefaults() GestureKeywordConfig {
 	if c.OpenPalmMinScore != 0 {
 		d.OpenPalmMinScore = c.OpenPalmMinScore
 	}
+	d.SameTopicWindowMs = c.SameTopicWindowMs // mặc định 0 = tắt
 	for label, keyword := range c.Mapping {
 		d.Mapping[label] = keyword
 	}
@@ -84,6 +88,9 @@ func (c GestureKeywordConfig) Validate() error {
 		c.OpenPalmHoldMs < 1 || c.OpenPalmHoldMs > 60000 || math.IsNaN(c.OpenPalmMinScore) ||
 		math.IsInf(c.OpenPalmMinScore, 0) || c.OpenPalmMinScore <= 0 || c.OpenPalmMinScore > 1 {
 		return fmt.Errorf("invalid gesture keyword cache/age/open-palm limits")
+	}
+	if c.SameTopicWindowMs < 0 || c.SameTopicWindowMs > 60000 {
+		return fmt.Errorf("gesture keyword same_topic_window_ms must be 0..60000")
 	}
 	if c.BaseURL != "" {
 		u, err := url.Parse(c.BaseURL)
@@ -118,6 +125,11 @@ type gestureKeywordSink struct {
 	seen   map[string]bool
 	order  []string
 	palms  map[uint64]*palmObservation
+	// Lần gửi gần nhất được MF trả 2xx (same_topic_window_ms): keyword và timestamp_ms của snapshot.
+	// Không xoá khi scope đổi; thời gian lùi (elapsed âm) coi như đã hết cửa sổ.
+	hasLast     bool
+	lastKeyword Keyword
+	lastSentMs  int64
 }
 
 func (s *HTTPCallbackSink) WithGestureKeywords(cfg GestureKeywordConfig) *HTTPCallbackSink {
@@ -345,6 +357,20 @@ func (s *HTTPCallbackSink) sendGestureKeywords(ctx context.Context, r pipeline.R
 				zap.String("reason", "duplicate_event"))
 			continue
 		}
+		// Cùng keyword với lần gửi 2xx gần nhất, còn trong cửa sổ: không gửi. Ghi nhớ event như đã xử lý để
+		// hết cửa sổ mà event vẫn còn hiệu lực thì cũng không gửi muộn (snapshot sau báo duplicate_event).
+		if w := k.cfg.SameTopicWindowMs; w > 0 && k.hasLast && event.keyword == k.lastKeyword {
+			if elapsed := g.TimestampMs - k.lastSentMs; elapsed >= 0 && elapsed < w {
+				zap.L().Info("keyword: skipped", zap.String("session_id", r.SessionID), zap.String("response_id", g.ResponseID),
+					zap.Int64("frame_id", g.FrameID), zap.Strings("event_ids", event.eventIDs), zap.Any("keyword", event.keyword),
+					zap.String("gesture", event.gesture), zap.Int64("elapsed_ms", elapsed), zap.Int64("window_ms", w),
+					zap.String("reason", "same_topic_within_window"))
+				for _, id := range event.ids {
+					k.remember(id)
+				}
+				continue
+			}
+		}
 		body, _ := json.Marshal(event.keyword)
 		zap.L().Info("keyword: sending", zap.String("session_id", r.SessionID), zap.String("response_id", g.ResponseID),
 			zap.Int64("frame_id", g.FrameID), zap.Strings("event_ids", event.eventIDs),
@@ -365,6 +391,7 @@ func (s *HTTPCallbackSink) sendGestureKeywords(ctx context.Context, r pipeline.R
 		for _, id := range event.ids {
 			k.remember(id)
 		}
+		k.hasLast, k.lastKeyword, k.lastSentMs = true, event.keyword, g.TimestampMs
 	}
 	return errors.Join(failures...)
 }

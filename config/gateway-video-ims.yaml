@@ -175,6 +175,10 @@ callback:
   ping_timeout_ms:      15000
   gesture_keywords:
     mode: keyword
+    # Cùng keyword (topic_label + topic_info) với lần gửi MF trả 2xx gần nhất, cách chưa tới N ms (theo
+    # timestamp_ms của snapshot) thì không gửi lại; keyword khác lần trước gửi ngay. Lần gửi lỗi không tính.
+    # 0 = tắt (mặc định code); 0..60000. Xem docs/giai-phap-keyword-cung-topic.md.
+    same_topic_window_ms: 3000
 
 # ── DCSF (CALL_CTRL) ─────────────────────────────────────────────────────────
 dcsf:
