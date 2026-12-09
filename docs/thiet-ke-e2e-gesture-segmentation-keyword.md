@@ -778,10 +778,12 @@ gesture độc lập dù cùng MF host.
 | ENODATA khi đọc trace trên WSL | Trace thử lại từ byte đã commit, ghi cảnh báo trong keyword-trace.log |
 
 Không đồng nhất các timeout: AI inference timeout, gRPC send/result timeout,
-HTTP timeout mỗi attempt, deadline tổng dispatcher, drain timeout và deadline
-playout MF có mục đích khác nhau. Runner tính deadline dispatcher theo ngân sách
-retry của một request HTTP. Snapshot tạo nhiều keyword vẫn chia sẻ deadline của
-lần dispatch; cần tính thêm fan-out này khi tune cho callback chậm. Tăng HTTP
+HTTP timeout mỗi attempt, drain timeout và deadline playout MF có mục đích khác
+nhau. Runner vẫn ghi `result.send_timeout_ms` theo ngân sách retry của một request
+HTTP, nhưng gateway hiện không dùng giá trị này: không có deadline tổng cho lần
+dispatch, mỗi request keyword tự giới hạn bởi 1 + `callback.max_retry` lần ×
+`callback.timeout_ms` cộng backoff. Snapshot tạo nhiều keyword gửi lần lượt nên
+thời gian cộng dồn; cần tính fan-out này khi tune cho callback chậm. Tăng HTTP
 timeout riêng lẻ không bảo đảm kết quả còn kịp render frame nguồn.
 
 ## 8. Kết thúc cuộc gọi và tiêu chí PASS

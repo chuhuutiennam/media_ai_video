@@ -30,8 +30,9 @@ nằm trong URL; gateway không gửi frame/track/tọa độ/TTL trong body. D�
 task override URL lấy từ `mediaResources.tCore.callbackUrls.gesture_recognition`.
 Tạo resource/callback bằng ctrl-result trước khi phát media.
 
-Gateway đánh dấu event đã gửi sau ACK 2xx; retry 5xx/lỗi mạng theo callback
-config và deadline dispatcher, không retry 4xx trong lần gửi đó. Với `same_topic_window_ms` > 0 (profile IMS 3000),
+Gateway đánh dấu event đã gửi sau ACK 2xx; retry 5xx/lỗi mạng/timeout theo
+callback config (tối đa 1 + `max_retry` lần, không có deadline tổng — §6), không
+retry 4xx trong lần gửi đó. Với `same_topic_window_ms` > 0 (profile IMS 3000),
 event mới có keyword trùng lần gửi 2xx gần nhất, cách chưa tới cửa sổ (theo
 `timestamp_ms` của snapshot), thì không gửi; keyword khác lần trước gửi ngay
 ([giai-phap-keyword-cung-topic.md](giai-phap-keyword-cung-topic.md)). MF lab ghi
@@ -307,9 +308,19 @@ Khi callback server không phản hồi hoặc trả về lỗi, gateway tự đ
 | Tình huống | Hành vi |
 |-----------|---------|
 | HTTP `5xx` | Retry — lỗi phía server, có thể tự phục hồi |
+| HTTP `1xx`/`3xx` (mọi mã ngoài `2xx`/`4xx`) | Retry, như `5xx` |
 | HTTP `4xx` | **Không retry** — lỗi phía client (sai URL, auth fail), retry vô ích |
-| Network error (timeout, connection refused) | Retry |
-| HTTP `2xx` | Thành công, không retry |
+| Network error (không có response header trong `timeout_ms`, connection refused/reset) | Retry |
+| HTTP `2xx` (mọi mã `2xx`, không riêng `200`) | Thành công, không retry |
+
+Tổng số lần gửi tối đa `1 + max_retry`, cùng body. **Không có deadline tổng** cho cả
+chuỗi retry: `result.send_timeout_ms` được đọc vào cấu hình dispatcher nhưng
+dispatcher hiện không dùng để giới hạn lần gửi. Trong lúc retry, worker dispatcher
+đang gửi bản tin đó bị giữ (tối đa `(1 + max_retry) × timeout_ms + max_retry ×
+retry_backoff_ms`).
+
+Callback thường (mask, ASR…) không có header `Idempotency-Key` (chỉ keyword có):
+nếu lần đầu đã tới MF nhưng phản hồi chậm quá `timeout_ms`, lần gửi lại là bản trùng.
 
 ### Tham số (cấu hình trong `callback:` section của YAML)
 
@@ -331,7 +342,20 @@ t=1400ms Lần 3: POST → timeout
 t=2600ms Lần 4: POST → 200 OK ✓
 ```
 
-Nếu hết tất cả retry vẫn lỗi: kết quả bị **drop** và `media_ai_dispatcher_send_errors_total` tăng 1.
+**Ví dụ thật** (trace server 2026-12-08, profile IMS: `timeout_ms` 2000, `max_retry` 3,
+`retry_backoff_ms` 500; MF ngừng phản hồi lúc 07:51:57):
+
+```
+07:51:57.220  Lần 1: POST video_mask frame 342 → hết 2000 ms ("Client.Timeout exceeded while awaiting headers")
+07:51:59.721  Lần 2: POST → 500
+07:52:00.224  Lần 3: POST → 500
+07:52:00.726  Lần 4: POST → 500 → drop
+```
+
+Nếu hết tất cả retry vẫn lỗi: kết quả bị **drop** (sink dead-letter có trong code nhưng
+không được cấu hình) và `media_ai_dispatcher_send_errors_total` tăng 1. Dispatcher log
+Warn `result: callback delivery failing` một lần khi callback bắt đầu lỗi; các lần lỗi
+sau chỉ ở mức Debug cho tới khi hồi phục (Info `result: callback delivery recovered`).
 
 ---
 

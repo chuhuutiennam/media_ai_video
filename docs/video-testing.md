@@ -573,14 +573,21 @@ trong body. Schema endpoint ở [OpenAPI callback](openapi-callback.yaml).
 | --- | --- |
 | HTTP 2xx | Đánh dấu các event trong request đã ACK; không gửi lại trong các snapshot tiếp theo khi key còn trong cache |
 | HTTP 4xx | Không retry request đó; ghi lỗi; MF lab trả 409 nếu cùng resource/key nhưng body khác |
-| HTTP 5xx, lỗi mạng hoặc timeout | Retry theo `callback.max_retry`, `callback.retry_backoff_ms`, cùng body và key |
-| Hết retry / hết deadline dispatcher | Trả lỗi cho dispatcher; event chưa ACK có thể được thử lại từ snapshot tiếp theo |
+| HTTP 5xx (và mọi mã ngoài 2xx/4xx), lỗi mạng hoặc timeout | Retry theo `callback.max_retry`, `callback.retry_backoff_ms`, cùng body và key |
+| Hết retry (1 + `callback.max_retry` lần) | Trả lỗi cho dispatcher; event chưa ACK có thể được thử lại từ snapshot tiếp theo |
 
-`callback.timeout_ms` giới hạn mỗi HTTP attempt. `result.send_timeout_ms`
-giới hạn toàn bộ lần dispatcher gửi snapshot, gồm mọi keyword và retry; deadline
-này có thể kết thúc trước khi đủ số retry cấu hình. Trong profile IMS hiện tại
-cả hai đều 2000 ms. `callback.max_retry: 3` nghĩa là tối đa 1 lần đầu + 3 retry
-khi deadline còn cho phép; đây không phải timeout gRPC bên worker gesture.
+`callback.timeout_ms` giới hạn mỗi HTTP attempt: không nhận được response header
+trong thời gian này thì attempt đó lỗi và được retry. Mỗi request keyword gửi tối
+đa 1 + `callback.max_retry` lần, cách nhau cố định `callback.retry_backoff_ms`.
+**Không có deadline tổng:** `result.send_timeout_ms` được đọc vào cấu hình
+dispatcher nhưng dispatcher hiện không dùng để giới hạn lần gửi, nên không cắt
+chuỗi retry. Profile IMS (`timeout_ms` 2000, `max_retry` 3, `retry_backoff_ms`
+500): một request tối đa 4 × 2 s + 3 × 0,5 s = 9,5 s, giữ worker dispatcher
+trong lúc đó; các keyword của một snapshot gửi lần lượt nên thời gian cộng dồn.
+Ví dụ thật (trace server 2026-12-08, callback mask frame 342): lần 1 hết 2000 ms
+không có phản hồi, lần 2–4 cách 500 ms đều nhận 500, bỏ sau 3,5 s — dài hơn
+`send_timeout_ms` 2000. `callback.max_retry` không phải timeout gRPC bên worker
+gesture.
 
 Cache gateway có giới hạn theo sink, không lưu bền qua đóng session/thay sink
 hoặc restart. MF lab chống trùng theo context/termination/key, tối đa 4096 mục,
