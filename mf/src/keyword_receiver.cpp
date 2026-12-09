@@ -1,6 +1,7 @@
 #include "keyword_receiver.hpp"
 
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 namespace mf {
@@ -37,14 +38,21 @@ std::vector<std::string> segments(const std::string& path) {
     }
     return parts;
 }
+// Hiệu ứng theo cặp (topic_label, topic_info): bảng mặc định gateway (EMOTION) và bảng emoji của
+// config/gateway-video-ims.yaml (8 cử chỉ; Open_Palm và Wave cùng gửi emoji/wave). Cặp emoji lấy cùng
+// hiệu ứng với cử chỉ đó ở bảng EMOTION; emoji/wave → greeting.
 std::string effect(const std::string& topic, const std::string& info) {
-    if (topic != "EMOTION") return "unmapped";
-    const std::map<std::string, std::string> effects = {
-        {"congrat", "fireworks"}, {"approve", "thumbs_up"}, {"disapprove", "thumbs_down"},
-        {"celebrate", "confetti"}, {"love", "hearts"}, {"determination", "sparks"},
-        {"hello", "greeting"}, {"attention", "highlight"}
+    static const std::map<std::pair<std::string, std::string>, std::string> effects = {
+        {{"EMOTION", "congrat"}, "fireworks"}, {{"EMOTION", "approve"}, "thumbs_up"},
+        {{"EMOTION", "disapprove"}, "thumbs_down"}, {{"EMOTION", "celebrate"}, "confetti"},
+        {{"EMOTION", "love"}, "hearts"}, {{"EMOTION", "determination"}, "sparks"},
+        {{"EMOTION", "hello"}, "greeting"}, {{"EMOTION", "attention"}, "highlight"},
+        {{"emoji", "like"}, "thumbs_up"}, {{"emoji", "wave"}, "greeting"},
+        {{"emoji", "heart"}, "hearts"}, {{"emoji", "thumb_down"}, "thumbs_down"},
+        {{"emoji", "victory"}, "confetti"}, {{"emoji", "closed_fist"}, "sparks"},
+        {{"emoji", "pointing_up"}, "highlight"}
     };
-    const auto it = effects.find(info);
+    const auto it = effects.find({topic, info});
     return it == effects.end() ? "unmapped" : it->second;
 }
 } // namespace

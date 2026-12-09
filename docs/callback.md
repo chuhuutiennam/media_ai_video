@@ -18,6 +18,12 @@ Idempotency-Key: <SHA-256 hex, giữ nguyên qua retry>
 {"topic_label":"EMOTION","topic_info":"approve"}
 ```
 
+Ví dụ trên theo mapping mặc định. Profile IMS (`config/gateway-video-ims.yaml`,
+2026-12-07) ghi đè đủ 8 gesture sang `topic_label` `emoji`, ví dụ Thumb_Up →
+`{"topic_label":"emoji","topic_info":"like"}`. Open_Palm và Wave cùng gửi
+`emoji/wave`. Bảng đầy đủ ở
+[video-testing.md](video-testing.md#gesture--mf-keyword-trong-module-hiện-tại).
+
 Body có đúng hai field, không dùng envelope ASR/legacy gesture. ID resource
 nằm trong URL; gateway không gửi frame/track/tọa độ/TTL trong body. Dịch vụ
 `video_effects` một leg nhận RTP tCore, gửi keyword tới resource **tAccess**;

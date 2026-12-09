@@ -436,7 +436,8 @@ Các kết quả E2E hai task/hai leg trong tài liệu nguồn không phải k�
 chứng của module này.
 
 Dùng `config/gateway-video-ims.yaml` làm nguồn cấu hình. Profile này đã chọn
-`keyword`; mặc định trong Go vẫn là `legacy`. Với profile khác, bổ sung phần
+`keyword` và ghi đè đủ tám gesture sang `topic_label` `emoji` (2026-12-07); mặc
+định trong Go vẫn là `legacy` với bảng `EMOTION`. Với profile khác, bổ sung phần
 dưới đây. CLI chỉ ghi đè cho lần test tương ứng.
 
 ```yaml
@@ -444,25 +445,41 @@ callback:
   gesture_keywords:
     mode: keyword
     same_topic_window_ms: 3000     # như gateway-video-ims.yaml; 0 = tắt (mặc định code)
-    mapping:
-      Wave: {topic_label: EMOTION, topic_info: congrat}
-      Thumb_Up: {topic_label: EMOTION, topic_info: approve}
+    mapping:                       # như gateway-video-ims.yaml
+      Thumb_Up:    {topic_label: "emoji", topic_info: "like"}
+      Wave:        {topic_label: "emoji", topic_info: "wave"}
+      ILoveYou:    {topic_label: "emoji", topic_info: "heart"}
+      Thumb_Down:  {topic_label: "emoji", topic_info: "thumb_down"}
+      Victory:     {topic_label: "emoji", topic_info: "victory"}
+      Closed_Fist: {topic_label: "emoji", topic_info: "closed_fist"}
+      Pointing_Up: {topic_label: "emoji", topic_info: "pointing_up"}
+      Open_Palm:   {topic_label: "emoji", topic_info: "wave"}
 ```
 
 Mapping có sẵn đủ tám gesture; các mục trong YAML chỉ override nhãn tương ứng.
-Mỗi mục override phải có đủ `topic_label` và `topic_info`; các nhãn khác giữ
-mapping mặc định. Đây là cấu hình nghiệp vụ, không thay đổi model AI.
+Mỗi mục override phải có đủ `topic_label` và `topic_info`; nhãn nào không liệt
+kê giữ mapping mặc định. Đây là cấu hình nghiệp vụ, không thay đổi model AI.
 
-| Gesture | `topic_label` | `topic_info` | Effect MF lab ghi nhận |
+| Gesture | Mặc định Go (`topic_label` / `topic_info`) | `gateway-video-ims.yaml` | Effect MF lab ghi nhận (mặc định / IMS) |
 | --- | --- | --- | --- |
-| Closed_Fist | EMOTION | determination | sparks |
-| Open_Palm | EMOTION | hello | greeting |
-| Pointing_Up | EMOTION | attention | highlight |
-| Thumb_Down | EMOTION | disapprove | thumbs_down |
-| Thumb_Up | EMOTION | approve | thumbs_up |
-| Victory | EMOTION | celebrate | confetti |
-| ILoveYou | EMOTION | love | hearts |
-| Wave | EMOTION | congrat | fireworks |
+| Closed_Fist | EMOTION / determination | **emoji / closed_fist** | sparks |
+| Open_Palm | EMOTION / hello | **emoji / wave** | greeting |
+| Pointing_Up | EMOTION / attention | **emoji / pointing_up** | highlight |
+| Thumb_Down | EMOTION / disapprove | **emoji / thumb_down** | thumbs_down |
+| Thumb_Up | EMOTION / approve | **emoji / like** | thumbs_up |
+| Victory | EMOTION / celebrate | **emoji / victory** | confetti |
+| ILoveYou | EMOTION / love | **emoji / heart** | hearts |
+| Wave | EMOTION / congrat | **emoji / wave** | fireworks / greeting |
+
+MF lab chọn effect theo cặp (`topic_label`, `topic_info`); cặp `emoji` lấy cùng
+effect với gesture đó ở bảng `EMOTION`, riêng `emoji/wave` (chung cho Open_Palm và
+Wave) là `greeting`. Cặp không có trong bảng ghi `effect: unmapped`.
+
+Với profile IMS, Open_Palm (gateway tự xác nhận) và Wave (AI) cùng gửi
+`emoji/wave`. Hai event khác `event_id` nên idempotency không gộp: một bàn tay
+được xác nhận Open_Palm rồi Wave sẽ gửi hai lần `emoji/wave`, trừ khi lần sau
+còn trong `same_topic_window_ms` (profile IMS 3000 ms, xem bên dưới). Hai bàn
+tay ra `emoji/wave` trong cùng một snapshot chỉ gửi một POST.
 
 Các tham số dưới `callback.gesture_keywords`:
 

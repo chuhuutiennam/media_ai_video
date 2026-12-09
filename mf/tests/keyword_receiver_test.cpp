@@ -2,6 +2,8 @@
 
 #include <iostream>
 #include <stdexcept>
+#include <string>
+#include <utility>
 #include <vector>
 
 int main() {
@@ -40,6 +42,26 @@ int main() {
         check(failed);
         check(receiver.handle("POST", path, body, "write-error", emit).second.at("duplicate") == false);
         check(receiver.received() == 4);
+        // Profile IMS (config/gateway-video-ims.yaml) gửi topic_label "emoji" cho cả 8 cử chỉ; mặc định
+        // gateway (profile khác) giữ EMOTION. Hiệu ứng chọn theo cặp (topic_label, topic_info).
+        const auto effect_of = [&](const std::string& label, const std::string& info, const std::string& key) {
+            const json keyword = {{"topic_label", label}, {"topic_info", info}};
+            check(receiver.handle("POST", path, keyword.dump(), key, emit).first == 200);
+            return events.back().at("effect").get<std::string>();
+        };
+        // Cùng cử chỉ thì cùng hiệu ứng với bảng EMOTION; Open_Palm và Wave cùng gửi emoji/wave → greeting.
+        const std::vector<std::pair<std::string, std::string>> ims = {
+            {"like", "thumbs_up"}, {"wave", "greeting"}, {"heart", "hearts"}, {"thumb_down", "thumbs_down"},
+            {"victory", "confetti"}, {"closed_fist", "sparks"}, {"pointing_up", "highlight"}
+        };
+        for (const auto& [info, want] : ims) {
+            const auto got = effect_of("emoji", info, "ims-" + info);
+            if (got != want) throw std::runtime_error("emoji/" + info + " effect " + got + ", want " + want);
+        }
+        check(effect_of("EMOTION", "approve", "default-approve") == "thumbs_up");
+        check(effect_of("emoji", "approve", "mixed-label") == "unmapped");
+        check(effect_of("EMOTION", "like", "mixed-info") == "unmapped");
+        check(receiver.received() == 14);
         std::cout << "keyword receiver tests passed\n";
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }

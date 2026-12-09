@@ -620,6 +620,13 @@ Lần chạy model thật mới ghi nhận `Thumb_Up → EMOTION/approve`. Bản
 mapping hiện có trong code; không phải tuyên bố video này đã kiểm chứng nhận
 diện thực tế đủ cả tám gesture.
 
+Profile IMS (`config/gateway-video-ims.yaml`, 2026-12-07) ghi đè đủ tám dòng sang
+`topic_label` `emoji`: Thumb_Up → `like`, Wave → `wave`, ILoveYou → `heart`,
+Thumb_Down → `thumb_down`, Victory → `victory`, Closed_Fist → `closed_fist`,
+Pointing_Up → `pointing_up`, Open_Palm → `wave`. MF lab chọn effect theo cặp; cặp
+`emoji` cùng effect với gesture đó ở bảng trên, riêng `emoji/wave` là `greeting`.
+Xem [video-testing.md](video-testing.md#gesture--mf-keyword-trong-module-hiện-tại).
+
 `None`, không có tay và nhãn chưa map không phát keyword. Open_Palm là nhãn tĩnh
 model hỗ trợ nhưng worker dùng cho Wave và không phát static reaction riêng;
 gateway fallback xác nhận ít nhất 3 mẫu trong 200 ms, score ≥ 0.6, reset khi mất

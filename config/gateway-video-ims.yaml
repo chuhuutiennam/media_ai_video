@@ -179,6 +179,18 @@ callback:
     # timestamp_ms của snapshot) thì không gửi lại; keyword khác lần trước gửi ngay. Lần gửi lỗi không tính.
     # 0 = tắt (mặc định code); 0..60000. Xem docs/giai-phap-keyword-cung-topic.md.
     same_topic_window_ms: 3000
+    # Ghi đè bảng mặc định (internal/result/gesture_keyword.go) theo từng cử chỉ; body gửi MF:
+    # {"topic_label": ..., "topic_info": ...}. Profile này ghi đè đủ 8 cử chỉ; cử chỉ nào bỏ khỏi
+    # danh sách sẽ quay về mặc định EMOTION/... của code. Open_Palm và Wave cùng gửi emoji/wave.
+    mapping:
+      Thumb_Up:    {topic_label: "emoji", topic_info: "like"}
+      Wave:        {topic_label: "emoji", topic_info: "wave"}
+      ILoveYou:    {topic_label: "emoji", topic_info: "heart"}
+      Thumb_Down:  {topic_label: "emoji", topic_info: "thumb_down"}
+      Victory:     {topic_label: "emoji", topic_info: "victory"}
+      Closed_Fist: {topic_label: "emoji", topic_info: "closed_fist"}
+      Pointing_Up: {topic_label: "emoji", topic_info: "pointing_up"}
+      Open_Palm:   {topic_label: "emoji", topic_info: "wave"}
 
 # ── DCSF (CALL_CTRL) ─────────────────────────────────────────────────────────
 dcsf:

@@ -2,10 +2,37 @@ package config
 
 import (
 	"fmt"
+	"maps"
 	"testing"
 
 	"media-ai-gateway/internal/result"
 )
+
+// Profile IMS ghi đè đủ 8 cử chỉ sang topic_label emoji (Open_Palm và Wave cùng emoji/wave); mặc định
+// trong code giữ EMOTION. So bảng sau WithDefaults — đúng bảng HTTPCallbackSink dùng để dựng body gửi MF.
+func TestGestureKeywordIMSProfileMapping(t *testing.T) {
+	profile, err := Load("../../config/gateway-video-ims.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	k := profile.ToCoordinatorConfig().GestureKeywords.WithDefaults()
+	if k.Mode != "keyword" {
+		t.Fatalf("IMS profile mode = %q, want keyword", k.Mode)
+	}
+	emoji := func(info string) result.Keyword { return result.Keyword{TopicLabel: "emoji", TopicInfo: info} }
+	want := map[string]result.Keyword{
+		"Thumb_Up": emoji("like"), "Wave": emoji("wave"), "ILoveYou": emoji("heart"),
+		"Thumb_Down": emoji("thumb_down"), "Victory": emoji("victory"), "Closed_Fist": emoji("closed_fist"),
+		"Pointing_Up": emoji("pointing_up"), "Open_Palm": emoji("wave"),
+	}
+	if !maps.Equal(k.Mapping, want) {
+		t.Fatalf("IMS keyword mapping = %v, want %v", k.Mapping, want)
+	}
+	if d := result.DefaultGestureKeywordConfig().Mapping; d["Thumb_Up"] != (result.Keyword{TopicLabel: "EMOTION", TopicInfo: "approve"}) ||
+		d["Wave"] != (result.Keyword{TopicLabel: "EMOTION", TopicInfo: "congrat"}) {
+		t.Fatalf("code default mapping changed: %v", d)
+	}
+}
 
 func TestGestureKeywordConfigDefaultsOverridesAndValidation(t *testing.T) {
 	cfg, err := Load(writeTemp(t, `callback:
