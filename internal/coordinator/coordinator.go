@@ -620,6 +620,17 @@ func (c *Coordinator) pumpResults(sess *session.Session, input <-chan pipeline.R
 				)
 				continue
 			}
+			// Mask không có dữ liệu (không có mask, rle_counts null / rỗng) không gửi MF: MF không vẽ được. Lớp chặn
+			// thứ hai — runRecv (video_client) đã đếm vào ai_result_errors_total và bỏ trước khi tới đây.
+			if r.IsVideoMask() && (r.VideoMask == nil || len(r.VideoMask.RLECounts) == 0) {
+				frameID := int64(-1)
+				if r.VideoMask != nil {
+					frameID = r.VideoMask.FrameID
+				}
+				zap.L().Debug("coordinator: video mask without rle_counts — dropped",
+					zap.String("session_id", sess.ID), zap.Int64("frame_id", frameID))
+				continue
+			}
 			if r.SessionID == "" {
 				r.SessionID = sess.ID
 			}

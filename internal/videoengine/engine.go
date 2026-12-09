@@ -31,9 +31,10 @@ type Config struct {
 	MaxSources, MaxSegmentation, MaxGesture int
 	QueueSize, MaxInflight, JPEGQuality     int
 	OpenTimeout, TaskTimeout, MaxFrameAge   time.Duration
-	// Segmentation worker results with status "error" for the frame just sent are
-	// dropped (not forwarded) until more than this many arrive in a row; then the
-	// task fails as before. 0 = fail on the first such result.
+	// Worker results for the frame just sent that RTPGW cannot use — status "error" (segmentation or
+	// gesture), or a mask with status "ok" whose rle_counts are empty or do not sum to width × height —
+	// are dropped (not forwarded) until more than this many arrive in a row; then the task fails as
+	// before. 0 = fail on the first such result.
 	MaxConsecutiveFrameErrors int
 }
 
@@ -436,8 +437,33 @@ func (e *Engine) receive(ctx context.Context, stream grpc.ServerStream, o *pb.So
 
 func (e *Engine) runTask(t *task, o *pb.SourceOpen) error {
 	var seq uint64
-	frameErrors := 0 // consecutive per-frame segmentation errors
-	frameErrorLogged := false
+	frameErrors := 0                  // consecutive per-frame worker errors
+	loggedCauses := map[string]bool{} // frame error causes already logged in this task
+	// The worker could not process this frame but keeps its stream in step.
+	// RTPGW rejects non-ok results, so drop the result instead of the whole task,
+	// unless more than MaxConsecutiveFrameErrors arrive in a row.
+	// cause: "status error" (the worker's own per-frame error) or "invalid mask
+	// RLE" (status ok, rle_counts empty or not summing to width × height). detail
+	// is the worker's error text; "" when its result has none (gesture: the reason
+	// is in the gesture worker's frame_error log). The first drop of each cause in
+	// a task is logged; later ones only count in the metric.
+	dropFrameError := func(kind, cause string, frameID int64, detail string) error {
+		e.workerFrameErrors.Add(1)
+		frameErrors++
+		last, reason := ", last: "+cause, ""
+		if detail != "" {
+			last, reason = fmt.Sprintf(", last: %q", detail), fmt.Sprintf(": %q", detail)
+		}
+		if frameErrors > e.cfg.MaxConsecutiveFrameErrors {
+			return fmt.Errorf("invalid worker %s: %d consecutive frame errors%s", kind, frameErrors, last)
+		}
+		if !loggedCauses[cause] {
+			loggedCauses[cause] = true
+			log.Printf("video engine: session=%s stream=%s frame=%d %s result dropped (%s)%s",
+				o.SessionId, o.StreamId, frameID, t.service, cause, reason)
+		}
+		return nil
+	}
 	for {
 		select {
 		case <-t.ctx.Done():
@@ -470,33 +496,41 @@ func (e *Engine) runTask(t *task, o *pb.SourceOpen) error {
 			if t.service == "segmentation" {
 				m := result.GetMask()
 				if m != nil && m.FrameId == f.FrameId && m.RtpTimestamp == f.RtpTimestamp && m.Status == "error" {
-					// The worker could not segment this frame but keeps its stream in step.
-					// RTPGW rejects non-ok masks, so drop the result instead of the whole task.
-					e.workerFrameErrors.Add(1)
-					frameErrors++
-					if frameErrors > e.cfg.MaxConsecutiveFrameErrors {
-						return fmt.Errorf("invalid worker mask: %d consecutive frame errors, last: %q", frameErrors, m.ErrorMessage)
-					}
-					if !frameErrorLogged { // first per task; later ones only count in the metric
-						frameErrorLogged = true
-						log.Printf("video engine: session=%s stream=%s frame=%d segmentation result dropped: %q",
-							o.SessionId, o.StreamId, m.FrameId, m.ErrorMessage)
+					if err := dropFrameError("mask", "status error", m.FrameId, m.ErrorMessage); err != nil {
+						return err
 					}
 					continue
 				}
 				if m == nil || m.FrameId != f.FrameId || m.RtpTimestamp != f.RtpTimestamp || m.Status != "ok" || m.MaskWidth != int32(f.Width) || m.MaskHeight != int32(f.Height) {
 					return fmt.Errorf("invalid worker mask")
 				}
+				// status "ok" without a usable RLE: a frame error like status "error". Forwarded, RTPGW's source
+				// client would fail the whole source stream (gesture included) on it.
+				if !maskRLEValid(m) {
+					if err := dropFrameError("mask", "invalid mask RLE", m.FrameId, ""); err != nil {
+						return err
+					}
+					continue
+				}
 				frameErrors = 0
 				e.masks.Add(1)
 				e.segFrames.Add(1)
 			} else {
 				g := result.GetGesture()
-				if g == nil || g.FrameId != f.FrameId || g.MediaEpoch != o.MediaEpoch || g.RtpTimestamp != uint32(f.RtpTimestamp) ||
-					g.ExtendedRtpTimestamp != f.ExtendedRtpTimestamp || g.TimestampMs != f.TimestampMs || g.OriginalWidth != uint32(f.OriginalWidth) ||
-					g.OriginalHeight != uint32(f.OriginalHeight) || g.Status != "ok" || len(g.Hands) > int(t.profile.MaxHands) {
+				sameFrame := g != nil && g.FrameId == f.FrameId && g.MediaEpoch == o.MediaEpoch && g.RtpTimestamp == uint32(f.RtpTimestamp) &&
+					g.ExtendedRtpTimestamp == f.ExtendedRtpTimestamp && g.TimestampMs == f.TimestampMs && g.OriginalWidth == uint32(f.OriginalWidth) &&
+					g.OriginalHeight == uint32(f.OriginalHeight)
+				if sameFrame && g.Status == "error" {
+					// GestureResult has no error text; the reason is in the gesture worker log.
+					if err := dropFrameError("gesture", "status error", g.FrameId, ""); err != nil {
+						return err
+					}
+					continue
+				}
+				if !sameFrame || g.Status != "ok" || len(g.Hands) > int(t.profile.MaxHands) {
 					return fmt.Errorf("invalid worker gesture")
 				}
+				frameErrors = 0
 				e.gestures.Add(1)
 				e.gestureFrames.Add(1)
 			}
@@ -538,4 +572,13 @@ func (e *Engine) prepare(item *sourceFrame, t *task) (*pb.VideoFrame, error) {
 	}
 	f.Width, f.Height, f.ImageData = uint32(w), uint32(h), b.Bytes()
 	return f, nil
+}
+
+// maskRLEValid: rle_counts không rỗng và tổng = mask_width × mask_height — điều RTPGW (source client) đòi ở mọi mask.
+func maskRLEValid(m *pb.VideoMask) bool {
+	var total uint64
+	for _, n := range m.RleCounts {
+		total += uint64(n)
+	}
+	return len(m.RleCounts) > 0 && total == uint64(m.MaskWidth)*uint64(m.MaskHeight)
 }

@@ -61,7 +61,7 @@ func TestReusedSessionIDKeepsNewSessionResources(t *testing.T) {
 			t.Fatalf("lần %d: AI stream của session mới bị đóng", i)
 		}
 		cur.VideoMaskResultQueue <- pipeline.RecognitionResult{SessionID: id, Kind: "video_mask", IsFinal: true,
-			VideoMask: &pipeline.VideoMask{FrameID: 1, Status: "ok"}}
+			VideoMask: &pipeline.VideoMask{FrameID: 1, MaskWidth: 64, MaskHeight: 64, RLECounts: []uint32{4096}, Status: "ok"}}
 		deadline := time.Now().Add(time.Second)
 		for {
 			mu.Lock()

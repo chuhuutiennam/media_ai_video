@@ -121,7 +121,10 @@ func (c *videoTaskClient) Recv() (pipeline.RecognitionResult, error) {
 		return pipeline.RecognitionResult{}, fmt.Errorf("gesture result does not match source frame: frame_id=%d pending=%t", g.FrameId, ok)
 	}
 	out := gestureFromProto(g)
-	if !out.Valid() {
+	// status "error": the worker could not process this frame (bad JPEG or
+	// MediaPipe result) but keeps its stream in step. Hand it on; runRecv counts
+	// it as a result error and drops it instead of ending the stream.
+	if !out.Valid() && g.Status != "error" {
 		return pipeline.RecognitionResult{}, fmt.Errorf("invalid gesture snapshot")
 	}
 	return pipeline.RecognitionResult{SessionID: c.session, StreamID: c.id, Kind: "video_gesture", AIService: c.service,

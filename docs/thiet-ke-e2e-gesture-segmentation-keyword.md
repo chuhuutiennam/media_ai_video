@@ -846,11 +846,35 @@ kết quả cùng frame. `task_status` báo lỗi task và không biến thành 
 Lỗi từng frame của segmentation (2026-12-07): worker mediapipe trả
 `mask.status="error"` cho frame không xử lý được rồi giữ stream. Engine bỏ kết quả
 đó, không gửi lên RTPGW (RTPGW coi mask khác `ok` là lỗi), không tăng `seq` và đếm
-`video_engine_worker_frame_errors_total`; log lần đầu mỗi task. Quá
+`video_engine_worker_frame_errors_total`; log lần đầu mỗi nguyên nhân trong task
+(`status error`, `invalid mask RLE`; chỉ `error_message` đầu tiên của mỗi nguyên nhân). Quá
 `--max-consecutive-frame-errors` (mặc định 10, `0` = fail ngay như trước) lỗi liên
-tiếp thì task `failed`; kết quả `ok` đặt lại bộ đếm. Mask lệch `frame_id`/
-`rtp_timestamp` hoặc status khác `ok`/`error` vẫn làm task `failed` ngay. Gesture
-chưa áp dụng cơ chế này.
+tiếp thì task `failed`; kết quả `ok` đặt lại bộ đếm. Mask `ok` có `rle_counts` rỗng
+hoặc tổng khác `mask_width × mask_height` cũng là lỗi từng frame (2026-12-08; trước đó
+RTPGW nhận rồi báo `invalid mask RLE`, mở lại cả source stream). Mask lệch `frame_id`/
+`rtp_timestamp`/kích thước hoặc status khác `ok`/`error` vẫn làm task `failed` ngay.
+
+Lỗi từng frame của gesture (2026-12-07): worker gesture trả
+`gesture.status="error"` (đủ source identity, không có hands, proto không có
+trường lỗi — lý do nằm trong log `frame_error` của worker) rồi giữ stream; quá
+`gesture.max_consecutive_frame_errors` (mặc định 10, `0` = abort như trước) lỗi
+liên tiếp thì worker abort RPC. Engine xử lý như segmentation, dùng chung
+`--max-consecutive-frame-errors` và `video_engine_worker_frame_errors_total`;
+gesture lệch identity hoặc status khác `ok`/`error` vẫn làm task `failed`.
+Direct-worker (profile IMS): `videoTaskClient.Recv` nhận kết quả `error` khớp
+frame đang chờ (giải phóng pending), `runRecv` đếm vào `ai_result_errors_total`
+rồi bỏ, không tới coordinator/callback; RTPGW không có ngưỡng riêng, ngưỡng nằm ở
+worker. Từ 2026-12-08 mask không dùng được cũng bị `runRecv` bỏ (`no mask`,
+`mask status not ok`, `empty rle_counts`) trước khi chọn mẫu log; log Warn
+`ai: video result error dropped` (`reason`, `error`) lần đầu mỗi lý do sau mỗi lần mở
+(lại) stream, lặp lại thì Debug. Khác gesture, segmentation gọi thẳng worker **không có
+ngưỡng ở đầu nào**: mediapipe không abort khi lỗi từng frame liên tiếp, RTPGW bỏ và đếm
+từng kết quả, stream không mở lại — worker lỗi mọi frame thì cả cuộc gọi không có mask;
+theo dõi bằng `ai_result_errors_total` và Warn trên. Kết quả lỗi (gesture hay mask)
+không được tính là stream mở lại đã chạy (không trả lại lượt
+`video.ai.max_retry`): worker lỗi mọi frame rồi abort INTERNAL vẫn dừng ở
+`retries_exhausted` thay vì mở lại suốt cuộc gọi. Thứ tự triển khai: RTPGW và Engine trước, worker gesture sau — RTPGW/Engine
+cũ coi `status="error"` là lỗi (direct mode mở lại stream, Engine fail task).
 
 Hai mode có cùng kiểu kết quả sau khi vào pipeline RTPGW, nhưng accounting
 input khác nhau: Engine nhận một JPEG nguồn có thể tạo nhiều task result;

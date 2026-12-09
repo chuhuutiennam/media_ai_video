@@ -845,5 +845,7 @@ qua `--gateway-config`. Các dòng (đều Debug):
   `none | compact | full` chọn mức chi tiết body. Chế độ keyword giữ log riêng `keyword: http request/response` (Info).
 
 Ghép theo `session_id` + `frame_id`. Đối chiếu số dòng `ai: video result received` với
-`media_ai_video_ai_results_received_total`: với N, số dòng = ⌈kết quả/N⌉. Chi tiết:
+`media_ai_video_ai_results_received_total` − `media_ai_video_ai_result_errors_total`: kết quả lỗi (gesture/mask
+không dùng được, `rle_counts` rỗng) bị bỏ trước khi chọn mẫu nên không có dòng log. Với N, mỗi stream và mỗi loại
+(mask, gesture) có ⌈kết quả dùng được/N⌉ dòng; một stream một loại: số dòng = ⌈(received − errors)/N⌉. Chi tiết:
 [giai-phap-log-ket-qua-ai-video.md](giai-phap-log-ket-qua-ai-video.md).

@@ -29,8 +29,11 @@ func logMask(frame int64) pipeline.RecognitionResult {
 
 func logGesture(frame int64) pipeline.RecognitionResult {
 	return pipeline.RecognitionResult{SessionID: "call-tcore", StreamID: "call:tcore:video", Kind: "video_gesture", AIService: "gesture_recognition",
-		GestureResult: &pipeline.GestureFrameResult{ResponseID: "rec/1", FrameID: frame, TimestampMs: frame * 33, Status: "ok",
-			Hands: []pipeline.GestureHand{{TrackID: 1, RawLabel: "Thumb_Up", ActiveReaction: &pipeline.Reaction{EventID: "e1", Gesture: "Thumb_Up"}}}}}
+		GestureResult: &pipeline.GestureFrameResult{MediaEpoch: "media", RecognizerEpoch: "rec", ResponseID: "rec/1", FrameID: frame,
+			TimestampMs: frame * 33, OriginalWidth: 640, OriginalHeight: 480, Status: "ok",
+			Hands: []pipeline.GestureHand{{TrackID: 1, RawLabel: "Thumb_Up", RawScore: 0.9, Center: []float64{0.5, 0.5},
+				BBox: []float64{0.4, 0.4, 0.6, 0.6}, ActiveReaction: &pipeline.Reaction{EventID: "e1", Gesture: "Thumb_Up", EmojiKey: "like",
+					StartedAtMs: frame * 33, ValidUntilMs: frame*33 + 1000}}}}}
 }
 
 // recvForLog chạy runRecv của một stream gọi thẳng worker trên các kết quả cho trước, trả các kết quả đã chuyển đi.

@@ -44,7 +44,8 @@ func (c *fakeRecvClient) Recv() (pipeline.RecognitionResult, error) {
 }
 
 func (c *fakeRecvClient) result() {
-	c.events <- fakeRecvEvent{r: pipeline.RecognitionResult{Kind: "video_mask", VideoMask: &pipeline.VideoMask{Status: "ok"}}}
+	c.events <- fakeRecvEvent{r: pipeline.RecognitionResult{Kind: "video_mask", VideoMask: &pipeline.VideoMask{MaskWidth: 1, MaskHeight: 1,
+		RLECounts: []uint32{1}, Status: "ok"}}}
 }
 func (c *fakeRecvClient) fail(code codes.Code) {
 	c.events <- fakeRecvEvent{err: status.Error(code, "worker gone")}

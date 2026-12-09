@@ -96,7 +96,7 @@ Lưu ý: comment `is_final` trong proto hiện còn mô tả “mask cuối củ
 | `mask_height` | `int32` | Chiều cao mask, pixel; khi thành công phải dương. Worker lấy kích thước từ mask model trả về; cấu hình mẫu cho mask `256×256`. | `256` |
 | `rle_counts` | `repeated uint32` | Độ dài các run của mask nhị phân theo row-major. Khi thành công, tổng counts bằng `mask_width × mask_height`. | `[32768, 32768]` |
 | `latency_ms` | `float` | Milliseconds xử lý phía worker. Hiện đo từ trước kiểm tra frame, qua decode JPEG/chờ inference/tạo RLE đến trước yield response; không bao gồm truyền mạng và thời gian chờ frame được lấy ra xử lý. Không dùng làm timestamp media hoặc độ trễ end-to-end. | `12.5` |
-| `status` | `string` | Worker hiện tại trả `"ok"` hoặc `"error"`. RTPGW chỉ chấp nhận mask có `"ok"`; giá trị khác/rỗng là kết quả không sử dụng được. | `"ok"` |
+| `status` | `string` | Worker hiện tại trả `"ok"` hoặc `"error"`. RTPGW chỉ chấp nhận mask có `"ok"` và `rle_counts` không rỗng; giá trị khác/rỗng là kết quả không sử dụng được. | `"ok"` |
 | `error_message` | `string` | Mô tả lỗi khi `status="error"`; thành công thường rỗng/bị bỏ khỏi log. Dùng chẩn đoán, không phân nhánh nghiệp vụ dựa hoàn toàn vào chuỗi lỗi thư viện. | `"encoding must be jpeg"` |
 
 Response không có kích thước ảnh gốc, `timestamp_ms`, `effect_type` hay ảnh gốc; RTPGW phải giữ dữ liệu cần thiết từ request/config. Khi `status="error"`, kích thước/counts có thể rỗng hoặc mới được gán một phần; kích thước khác 0 không chứng minh mask hợp lệ.
@@ -198,6 +198,17 @@ Giữ envelope và các trường khác như response 5.2, thay `rle_counts`:
 | Mọi pixel đều là foreground | `[0, 65536]` | `status="ok"`, mask hợp lệ toàn 1; giữ toàn bộ ảnh gốc. |
 
 Không nhầm `rle_counts=[]` với “không có người”: mảng rỗng là mask không hợp lệ khi kích thước dương.
+RTPGW không gửi MF mask có `rle_counts` rỗng/thiếu — kể cả khi `status="ok"` — hay phản hồi mask không có `mask`.
+Trước 2026-12-08 MF nhận `"rle_counts":null`, `"rle_counts":[]` hoặc `video.mask.result` không có `video_mask`.
+- Worker trực tiếp (profile IMS): nhánh nhận kết quả của AI stream đếm vào `media_ai_video_ai_result_errors_total`
+  rồi bỏ, như mask `status` khác `"ok"`. Log Warn `ai: video result error dropped` (`reason`, `frame_id`, `status`,
+  `error` = `error_message` của AI) lần đầu mỗi `reason` sau mỗi lần mở (lại) stream, lặp lại thì Debug. Kết quả lỗi không trả lại lượt `video.ai.max_retry` khi stream vừa mở
+  lại. Coordinator chặn thêm một lần (Debug `coordinator: video mask without rle_counts — dropped`).
+- AI Engine: mask `status="ok"` có `rle_counts` rỗng hoặc tổng khác `mask_width × mask_height` là lỗi từng frame như
+  `status="error"` (`video_engine_worker_frame_errors_total`, chung ngưỡng `--max-consecutive-frame-errors`; log lần
+  đầu mỗi nguyên nhân trong task: `result dropped (status error)` / `result dropped (invalid mask RLE)`, chỉ
+  `error_message` đầu tiên của mỗi nguyên nhân), không
+  làm hỏng source stream (trước 2026-12-08: RTPGW báo `invalid mask RLE` và mở lại stream, mất cả gesture).
 
 ### 5.4. Lỗi frame: JPEG sai kích thước
 

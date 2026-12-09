@@ -29,7 +29,7 @@ func main() {
 	flag.DurationVar(&cfg.MaxFrameAge, "max-frame-age", cfg.MaxFrameAge, "maximum engine queue age before inference")
 	flag.DurationVar(&cfg.TaskTimeout, "task-timeout", cfg.TaskTimeout, "worker send/inference deadline")
 	flag.IntVar(&cfg.MaxConsecutiveFrameErrors, "max-consecutive-frame-errors", cfg.MaxConsecutiveFrameErrors,
-		"drop up to N consecutive segmentation frame errors before failing the task; 0 = fail on the first")
+		"drop up to N consecutive worker frame errors (status error, or a mask with invalid rle_counts) before failing the task; 0 = fail on the first")
 	flag.Parse()
 	engine, err := videoengine.New(cfg)
 	if err != nil {

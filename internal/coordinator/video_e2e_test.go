@@ -222,7 +222,7 @@ func TestStartVideoOnly_NoAudioCodec(t *testing.T) {
 
 	client.results <- pipeline.RecognitionResult{
 		SessionID: sess.ID, Kind: "video_mask", IsFinal: true,
-		VideoMask: &pipeline.VideoMask{FrameID: frame.FrameID, MaskWidth: 64, MaskHeight: 64, Status: "ok"},
+		VideoMask: &pipeline.VideoMask{FrameID: frame.FrameID, MaskWidth: 64, MaskHeight: 64, RLECounts: []uint32{4096}, Status: "ok"},
 	}
 
 	select {

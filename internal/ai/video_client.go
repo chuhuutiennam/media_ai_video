@@ -59,8 +59,8 @@ type VideoStream struct {
 
 	mu      sync.Mutex
 	err     error
-	retries int // số lần mở lại liên tiếp chưa có kết quả; về 0 khi stream mới nhận kết quả
-	// reopened: stream vừa được mở lại, chờ kết quả đầu tiên để đặt lại retries.
+	retries int // số lần mở lại liên tiếp chưa có kết quả dùng được; về 0 khi stream mới nhận kết quả dùng được
+	// reopened: stream vừa được mở lại, chờ kết quả dùng được đầu tiên (resultErrorReason rỗng) để đặt lại retries.
 	reopened atomic.Bool
 	// eosSent: gateway đã kết thúc chiều gửi của stream hiện tại (EOS / đóng frame input).
 	eosSent atomic.Bool
@@ -74,6 +74,9 @@ type VideoStream struct {
 	// resultNo: số kết quả đã nhận theo loại (0 mask, 1 gesture), để chọn mẫu log.video_results.
 	// Chỉ runRecv dùng; các runRecv của một stream chạy lần lượt (runPair chờ xong mới mở lại).
 	resultNo [2]uint64
+	// resultErrorWarned: lý do (resultErrorReason) đã log Warn kể từ lần mở (lại) stream gần nhất; kết quả lỗi cùng lý
+	// do sau đó chỉ Debug. runRecv ghi, runWithReconnect xoá khi mở lại (sau khi runRecv cũ đã xong).
+	resultErrorWarned map[string]bool
 
 	sourceMode       bool
 	aiService        string
@@ -149,7 +152,8 @@ func (s *VideoStream) stopped(reason string, err error) {
 }
 
 // runWithReconnect chạy stream và mở lại khi lỗi. Mở lại lỗi (vd worker chưa chạy lại) cũng tính
-// một lượt và thử tiếp sau backoff. retries về 0 khi stream mới nhận được kết quả (runRecv), nên
+// một lượt và thử tiếp sau backoff. retries về 0 khi stream mới nhận được kết quả dùng được (runRecv; kết quả
+// lỗi — resultErrorReason — không tính), nên
 // MaxRetries giới hạn số lần lỗi liên tiếp, không phải cả đời stream.
 func (s *VideoStream) runWithReconnect(
 	ctx context.Context,
@@ -215,6 +219,7 @@ func (s *VideoStream) runWithReconnect(
 			continue
 		}
 		s.reopened.Store(true)
+		s.resultErrorWarned = nil // stream mới (có thể worker khác): Warn lại lỗi đầu tiên mỗi lý do
 		zap.L().Info("ai: video stream reopened", zap.String("session_id", sessionID), zap.String("stream_id", streamID),
 			zap.String("ai_service", s.aiService), zap.Int("attempt", attempt))
 		client = newClient
@@ -364,7 +369,15 @@ func (s *VideoStream) runRecv(ctx context.Context, client VideoStreamClient, res
 			return
 		}
 
-		if s.reopened.CompareAndSwap(true, false) {
+		// A result the gateway cannot use (resultErrorReason) — a frame the worker
+		// could not process, a mask without rle_counts — keeps the stream in step but
+		// is no proof a reopened stream works (a worker failing every frame would get
+		// max_retry back on each reopen). It is counted, then dropped before trace
+		// sampling: sinks and MF get usable results only, and an unusable result never
+		// takes a sample slot (a sampled result can still be dropped later, e.g. by a
+		// full result queue, and then has no callback log).
+		errReason := resultErrorReason(&r)
+		if errReason == "" && s.reopened.CompareAndSwap(true, false) {
 			s.mu.Lock()
 			s.retries = 0 // stream mở lại đã chạy được: lần lỗi sau có lại đủ max_retry lượt
 			s.mu.Unlock()
@@ -376,9 +389,13 @@ func (s *VideoStream) runRecv(ctx context.Context, client VideoStreamClient, res
 			if r.IsVideoGesture() {
 				s.totals.gestureResults.Add(1)
 			}
-			if (r.IsVideoGesture() && !r.GestureResult.Valid()) || (!r.IsVideoGesture() && (r.VideoMask == nil || r.VideoMask.Status != "ok")) {
+			if errReason != "" {
 				s.totals.resultErrors.Add(1)
 			}
+		}
+		if errReason != "" {
+			s.logResultError(&r, errReason)
+			continue
 		}
 		s.traceResult(&r)
 
@@ -412,6 +429,59 @@ func (s *VideoStream) runRecv(ctx context.Context, client VideoStreamClient, res
 			}
 		}
 	}
+}
+
+// resultErrorReason: vì sao kết quả AI video không dùng được, "" nếu dùng được. Gesture: snapshot không hợp lệ (các
+// dialer chỉ để lọt status "error"). Mask: không có mask, status khác "ok", rle_counts rỗng (MF không vẽ được).
+func resultErrorReason(r *pipeline.RecognitionResult) string {
+	switch {
+	case r.IsVideoGesture():
+		if g := r.GestureResult; g != nil && g.Status != "ok" {
+			return "gesture status not ok"
+		}
+		if !r.GestureResult.Valid() {
+			return "invalid gesture snapshot"
+		}
+	case r.VideoMask == nil:
+		return "no mask"
+	case r.VideoMask.Status != "ok":
+		return "mask status not ok"
+	case len(r.VideoMask.RLECounts) == 0:
+		return "empty rle_counts"
+	}
+	return ""
+}
+
+// logResultError: kết quả lỗi đầu tiên mỗi lý do (resultErrorReason, tối đa 5) sau mỗi lần mở (lại) stream ở mức Warn (thấy được ở level
+// info) — lý do mới không bị che sau Warn trước —, lặp lại thì Debug; số lượng đầy đủ ở ai_result_errors_total.
+func (s *VideoStream) logResultError(r *pipeline.RecognitionResult, reason string) {
+	level := zapcore.DebugLevel
+	if !s.resultErrorWarned[reason] {
+		if s.resultErrorWarned == nil {
+			s.resultErrorWarned = make(map[string]bool)
+		}
+		s.resultErrorWarned[reason], level = true, zapcore.WarnLevel
+	}
+	ce := zap.L().Check(level, "ai: video result error dropped")
+	if ce == nil {
+		return
+	}
+	frameID, status, errText := int64(-1), "", ""
+	if g := r.GestureResult; g != nil {
+		frameID, status = g.FrameID, g.Status // gesture không có trường lỗi: lý do nằm trong log worker
+	} else if m := r.VideoMask; m != nil {
+		frameID, status, errText = m.FrameID, m.Status, m.ErrorMessage
+	}
+	fields := []zap.Field{zap.String("session_id", s.SessionID), zap.String("stream_id", s.StreamID),
+		zap.String("ai_service", s.aiService), zap.String("kind", r.Kind), zap.Int64("frame_id", frameID),
+		zap.String("status", status), zap.String("reason", reason)}
+	if errText != "" {
+		fields = append(fields, zap.String("error", errText))
+	}
+	if level == zapcore.WarnLevel {
+		fields = append(fields, zap.String("note", "first of this reason since the stream (re)opened; repeats at debug, all in ai_result_errors_total"))
+	}
+	ce.Write(fields...)
 }
 
 // traceResult chọn mẫu theo log.video_results.every_n: kết quả đầu tiên và mỗi N kết quả của stream, đếm riêng

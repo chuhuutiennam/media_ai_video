@@ -27,8 +27,9 @@ func TestMixedSourceRoutesGesturePastFullMaskResultQueue(t *testing.T) {
 	totals := &videoCounters{}
 	s := &VideoStream{sourceMode: true, gestureResultOut: gestures, totals: totals}
 	client := &taskResultClient{results: []pipeline.RecognitionResult{
-		{Kind: "video_mask", Seq: 2},
-		{Kind: "video_gesture", Seq: 3},
+		{Kind: "video_mask", Seq: 2, VideoMask: &pipeline.VideoMask{FrameID: 2, MaskWidth: 1, MaskHeight: 1, RLECounts: []uint32{1}, Status: "ok"}},
+		{Kind: "video_gesture", Seq: 3, GestureResult: &pipeline.GestureFrameResult{MediaEpoch: "media", RecognizerEpoch: "rec",
+			ResponseID: "rec/3", FrameID: 3, OriginalWidth: 4, OriginalHeight: 4, Status: "ok"}},
 	}}
 	s.runRecv(context.Background(), client, masks)
 	select {

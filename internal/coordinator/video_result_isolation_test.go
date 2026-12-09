@@ -83,8 +83,9 @@ func TestVideoTasksUseSeparateResultPumpsAndPreserveCallbacks(t *testing.T) {
 		t.Fatal("AI task streams are not independent")
 	}
 	maskSess, gestureSess := sessions["video_segment"], sessions["gesture_recognition"]
-	mask.results <- pipeline.RecognitionResult{SessionID: maskSess.ID, Kind: "video_mask", IsFinal: true, VideoMask: &pipeline.VideoMask{FrameID: 1, Status: "ok"}}
-	gesture.results <- pipeline.RecognitionResult{SessionID: gestureSess.ID, Kind: "video_gesture", AIService: "gesture_recognition", GestureResult: &pipeline.GestureFrameResult{FrameID: 2}}
+	mask.results <- pipeline.RecognitionResult{SessionID: maskSess.ID, Kind: "video_mask", IsFinal: true, VideoMask: &pipeline.VideoMask{FrameID: 1, MaskWidth: 64, MaskHeight: 64, RLECounts: []uint32{4096}, Status: "ok"}}
+	gesture.results <- pipeline.RecognitionResult{SessionID: gestureSess.ID, Kind: "video_gesture", AIService: "gesture_recognition", GestureResult: &pipeline.GestureFrameResult{
+		MediaEpoch: "media", RecognizerEpoch: "rec", ResponseID: "rec/2", FrameID: 2, OriginalWidth: 64, OriginalHeight: 64, Status: "ok"}}
 	got := map[string]string{}
 	for len(got) < 2 {
 		select {

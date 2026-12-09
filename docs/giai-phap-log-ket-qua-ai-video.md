@@ -40,7 +40,10 @@ log:
 ```
 
 - Lấy mẫu theo **từng stream AI**, đếm riêng mask và gesture (nhánh AI Engine mang cả hai trên một stream):
-  ghi kết quả thứ 1, N+1, 2N+1… → ⌈n/N⌉ dòng cho n kết quả. Stream mở lại sau lỗi vẫn đếm tiếp.
+  ghi kết quả thứ 1, N+1, 2N+1… → ⌈n/N⌉ dòng cho n kết quả dùng được. Kết quả lỗi (`reason` của log
+  `ai: video result error dropped`: `no mask`, `mask status not ok`, `empty rle_counts`, `gesture status not ok`, `invalid gesture snapshot` — đếm ở `ai_result_errors_total`) bị bỏ trước khi chọn
+  mẫu: không có dòng log, không chiếm lượt. Mẫu vẫn có thể bị bỏ sau đó (hàng đợi kết quả đầy, bộ lọc coordinator,
+  keyword không có tay) — khi đó không có log callback HTTP/2. Stream mở lại sau lỗi vẫn đếm tiếp.
 - `http` chỉ có tác dụng khi `every_n >= 1`.
 - `Load` báo lỗi khi `every_n < 0`, `http_body` khác `none|compact|full`, hoặc `full` mà `http_body_max_bytes < 1`.
 - Chỉ đọc từ YAML (`--config`): khi có `--config`, biến môi trường không ghi đè; configmap trong
