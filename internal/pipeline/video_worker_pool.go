@@ -38,6 +38,8 @@ type VideoStats struct {
 
 	// Frame decoder đóng theo slice header vì nguồn không bật marker, RTP timestamp không đổi (MF)
 	InferredFrameBoundaries uint64
+	// AU chỉ có SPS/PPS decoder ghép vào AU sau thay vì giải mã riêng (MF bật marker trên gói SPS, PPS)
+	ParamSetMerges uint64
 }
 
 // VideoWorkerPool nhận VideoJob (RTP packet H264), đẩy vào decode chain
@@ -62,6 +64,7 @@ type VideoWorkerPool struct {
 
 	packetGaps, waitEpisodes, waitDrops, waitMs atomic.Uint64
 	inferredBoundaries                          atomic.Uint64
+	paramSetMerges                              atomic.Uint64
 }
 
 // NewVideoWorkerPool tạo VideoWorkerPool với config cho trước.
@@ -176,9 +179,10 @@ func (wp *VideoWorkerPool) worker(ctx context.Context, shard chan VideoJob) {
 			// UnregisterSession without retaining closed decoders or session IDs.
 			frames, dropped, errors := sp.framesOut.Load(), sp.framesDropped.Load(), sp.decodeErrs.Load()
 			gaps, episodes, waitDrops, waitMs := sp.packetGaps.Load(), sp.waitEpisodes.Load(), sp.waitDrops.Load(), sp.waitMs.Load()
-			oversize, inferred := sp.oversizeFrames.Load(), sp.inferredBoundaries.Load()
+			oversize, inferred, merges := sp.oversizeFrames.Load(), sp.inferredBoundaries.Load(), sp.paramSetMerges.Load()
 			sp.push(job.Packet)
 			wp.inferredBoundaries.Add(sp.inferredBoundaries.Load() - inferred)
+			wp.paramSetMerges.Add(sp.paramSetMerges.Load() - merges)
 			wp.oversize.Add(sp.oversizeFrames.Load() - oversize)
 			wp.frames.Add(sp.framesOut.Load() - frames)
 			wp.framesDropped.Add(sp.framesDropped.Load() - dropped)
@@ -209,6 +213,7 @@ func (wp *VideoWorkerPool) Stats() VideoStats {
 		WaitIDRMsTotal:       wp.waitMs.Load(),
 
 		InferredFrameBoundaries: wp.inferredBoundaries.Load(),
+		ParamSetMerges:          wp.paramSetMerges.Load(),
 	}
 }
 

@@ -254,6 +254,7 @@ func main() {
 		pipelineFields := []zap.Field{zap.Int("workers", cfg.Video.WorkerCount),
 			zap.Bool("rtp_compat_infer_frame_boundary", cfg.Video.RTPCompat.InferFrameBoundary),
 			zap.Bool("rtp_compat_arrival_timestamp", cfg.Video.RTPCompat.ArrivalTimestamp),
+			zap.Bool("rtp_compat_merge_parameter_sets", cfg.Video.RTPCompat.MergeParameterSets),
 			zap.Int("sample_burst", cfg.Video.SampleBurst)}
 		if len(cfg.Video.Services) == 0 { // config cũ / AI Engine: thông số AI chung; video.services ghi theo từng dịch vụ ở trên
 			pipelineFields = append(pipelineFields, zap.Int("infer_fps", cfg.Video.InferFPS), zap.String("default_effect", cfg.Video.DefaultEffectType))

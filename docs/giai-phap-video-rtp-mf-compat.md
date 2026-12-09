@@ -48,6 +48,7 @@ video:
   rtp_compat:
     infer_frame_boundary: true   # luồng chưa có gói marker: đóng frame khi slice đầu frame sau tới
     arrival_timestamp: true      # RTP timestamp không tăng: timestamp_ms theo giờ nhận gói
+    merge_parameter_sets: true   # (2026-12-08, §7) frame chỉ có SPS/PPS ghép vào frame sau
 ```
 
 Có trong 6 file `config/gateway-*video*.yaml` (giải thích đủ ở `gateway-video-ims.yaml`, file server dùng).
@@ -130,8 +131,9 @@ trường cho hai khoá này. Log khởi động `video pipeline enabled` in `rt
   `config/video_sample_burst_test.go`, `coordinator/video_sample_burst_test.go`; review lần 4–5:
   `codec/video/rtp_timestamp_test.go` (RTP lùi quá gốc, cả frame ra muộn qua reorder).
 - x264 45 AU gửi kiểu MF: 44 frame (frame cuối chờ frame sau), 0 lỗi giải mã. Luồng có marker: 0 lần suy ra.
-- Trace (`TestDecoder_MFTraceReplay`, đặt `MF_TRACE_PCAP`): mọi luồng giải mã đủ số slice từ IDR đầu trừ
-  frame cuối, 0 lỗi giải mã. `corrupted_au` 0–12 bằng đúng số mảnh FU-A lẻ ở đầu trace (bắt giữa slice).
+- Trace (`TestDecoder_MFTraceReplay`; mặc định trace 12-03 và 12-08 trong `data/trace/` — trace 12-08:
+  `mkdir -p data/trace/20261208083732_trace && tar -xf data/trace/20261208083732_trace.tar.gz -C
+  data/trace/20261208083732_trace`; `MF_TRACE_PCAP` thay, khi đó chỉ ghi log): mọi luồng giải mã đủ số slice từ IDR đầu trừ frame cuối, 0 lỗi giải mã. `corrupted_au` 0–12 bằng đúng số mảnh FU-A lẻ ở đầu trace (bắt giữa slice).
 
   | Cổng | Gói | Picture | Từ IDR đầu | Giải mã |
   | --- | --- | --- | --- | --- |
@@ -190,7 +192,134 @@ trường cho hai khoá này. Log khởi động `video pipeline enabled` in `rt
 - **E2E với trace MF:** `test-video-e2e.sh` kiểm độ phủ theo RTP timestamp của mask (≥ 75% thời lượng),
   nên FAIL dù luồng chạy đúng. Ngưỡng mặc định 60% × `infer_fps` × thời lượng (171 với trace này) đã đạt
   sau F3 (272). Lab xuất video (`--frames-dir`, MF render) cũng cần RTP timestamp riêng mỗi frame.
+- **`merge_parameter_sets` (§7):** chỉ AU gồm SPS/PPS được ghép. AU chỉ có SEI/AUD/end of sequence… (có
+  marker, không slice) vẫn ra decoder riêng: libavcodec vẫn in `no frame!` cho chúng — chưa gặp ở MF. Nếu AU
+  kế tiếp có NAL khác AUD là AU như vậy (vd. SPS, PPS rồi SEI đều có marker, trước IDR) thì SPS/PPS đi cùng AU
+  đó chứ không cùng frame sau; decoder vẫn nhận SPS/PPS trước frame (x264: 45/45 frame như khi tắt ghép).
+  Tương tự với end of sequence (review lượt 3 R2: SPS, PPS rồi EOS có marker ra AU `7 8 10`). SPS/PPS không
+  đọc được id (cụt) thì AU ra decoder như cũ và không vào cache. AU chỉ có SPS/PPS ở cuối luồng không ra decoder.
+- **Thứ tự SPS/PPS ghép từ cache:** mọi SPS rồi mọi PPS, trong mỗi loại theo lần đến đầu của id — không theo
+  thứ tự đến tuyệt đối (review lượt 3 R3: SPS 1 tới sau PPS 0 vẫn đứng trước). Không ảnh hưởng giải mã với
+  FFmpeg 8.1.3: SPS đổi không xoá PPS đã nhận (`h264_ps.c`, đoạn xoá PPS theo SPS nằm trong `#if 0`).
+- **AU đưa decoder có thể lớn hơn `max_access_unit_size`** (review lượt 3 R4): SPS/PPS ghép từ cache không
+  tính vào giới hạn (lượt 2 F2), thêm tối đa cỡ cache (tổng cache ≤ `max_access_unit_size`).
+- **Cache SPS/PPS đầy** (review lượt 4 N1, N2; chỉ khi tổng SPS/PPS gần `max_access_unit_size` — mặc định 8 MiB,
+  YAML không đặt được; encoder thật không tới): SPS/PPS id mới không vào cache — gửi lúc chờ IDR thì bị bỏ, IDR
+  sau mất gói thiếu nó (giới hạn 64 byte: IDR có 14 PPS, thiếu PPS 19); bản mới lớn hơn của id đã có không thay
+  được bản cũ, IDR sau mất gói nhận bản cũ (SPS 0 5 byte thay vì 9). Không sửa.
+- **Cache giữ mọi id tới hết cuộc gọi** (lượt 4 N3): nguồn đổi id (x264 `sps-id` 0 → 1) thì IDR sau mất gói
+  nhận cả SPS/PPS id cũ (`7 7 8 8 5`); giải mã không ảnh hưởng (60/60 frame, 0 lỗi, không log
+  `non-existing SPS`). Mỗi IDR của MF có một lần cache được ghép vào AU PPS rồi bỏ cùng AU đó (lượt 4 N4: trace
+  12-08 88 lần × 28 byte). Không sửa.
 - Review lượt 2 nêu nhưng **không tái hiện được** nên không sửa: (1) frame B/đổi bộ đệm sắp xếp lại làm
   luồng chuẩn chuyển sang giờ nhận gói — x264 2–3 B-frame, có/không pyramid, có/không
   `bitstream_restriction`: 0 lần timestamp ra khỏi decoder không tăng (libavcodec bỏ frame đến muộn chứ
   không trả sai thứ tự); (2) test coordinator phụ thuộc thời gian — `-race -count=20`, 12 nhân bận: pass.
+
+## 7. Marker trên gói SPS/PPS (`merge_parameter_sets`, trace 2026-12-08)
+
+**Hiện trạng.** Trace server `data/trace/20261208083732_trace/` (`gateway-real-ai.log` +
+`ingress-20261207-173844-0001.pcap`, 3 cuộc gọi × 2 leg, cổng 20000–20010): MF nay gửi RTP timestamp đổi
+theo frame và marker ở gói cuối mỗi frame (khác trace 12-03), nhưng **gói SPS và PPS đứng riêng trước mỗi
+IDR cũng bật marker**, cùng timestamp với IDR:
+
+```
+seq61970 ts1615363810 SPS marker | seq61971 PPS marker | seq61972 FU-A IDR start … FU-A end marker
+```
+
+**Lỗi đã tái hiện.** Parser đóng access unit theo marker (RFC 6184) nên mỗi IDR sinh hai access unit chỉ có
+SPS / chỉ có PPS; libavcodec in `[h264 @ 0x…] no frame!` ra stderr và `decode_errors` tăng 1 mỗi access unit.
+Server: 176 dòng, 6 decoder 64/62/14/14/12/10. `TestDecoder_MFTraceReplay` với pcap trên (FFmpeg 8.1.3 như
+server) ra đúng 176 dòng, `decode_errors` từng luồng khớp từng số. Không mất frame: số frame giải mã bằng số
+slice từ IDR đầu (trừ frame cuối), AI nhận đủ. Cặp đầu luồng không gây lỗi vì lúc đó parser đang chờ IDR,
+SPS/PPS chỉ vào cache.
+
+**Thiết kế** (`h264_rtp_parser.cpp`, sau ba lượt review): parser giữ **cache SPS/PPS theo (loại, id)** —
+`seq_parameter_set_id` / `pic_parameter_set_id` đọc bằng ue(v), mỗi id bản sau cùng (giữ vị trí lần đến đầu),
+≤ 32 SPS + 256 PPS, tổng ≤ `max_access_unit_size`; SPS/PPS không đọc được id (cụt) không vào cache. Cache thay
+cache 1 SPS + 1 PPS cũ và dùng cho hai việc: (1) hết chờ IDR (đầu luồng, sau mất gói): IDR được ghép mọi
+SPS/PPS trong cache; (2) access unit đóng (theo marker hoặc timestamp đổi) mà không có slice và **chỉ gồm
+SPS/PPS đều đã vào cache** không ra decoder (đếm `param_set_merges`); NAL đầu tiên không phải AUD của access
+unit sau được ghép trước nó mọi SPS rồi mọi PPS trong cache (PPS tham chiếu SPS): AUD vẫn là NAL đầu; SPS/PPS
+riêng của access unit đó (mới hơn) đứng sau nên decoder dùng bản mới. Phần ghép từ cache không tính vào
+`max_access_unit_size` (`inserted_bytes`) — cache đã giới hạn riêng. Access unit có NAL khác (AUD, SEI, end of
+sequence…), hay có SPS/PPS không vào được cache, ra decoder như cũ. Mất gói / `Reset` chỉ bỏ cờ ghép (chuyển
+sang chờ IDR, IDR sau được ghép cả cache); `Reset` xoá cache. Luồng không marker vốn đã giữ NAL như vậy khi suy
+ranh giới (§4.2); thay đổi này áp dụng cho mọi luồng.
+
+Bản đầu (trước review) giữ cả byte Annex-B của access unit không slice gồm SPS/PPS/SEI/AUD rồi ghép vào
+access unit sau. `/code-review` nêu và đã tái hiện: (1) nhiều access unit như vậy liên tiếp cộng dồn — 4 cặp
+SPS/PPS với `max_access_unit_size` 64 làm IDR sau bị bỏ, chờ IDR (tắt ghép: IDR vẫn giải mã); (2) dời
+AUD/SEI sai thứ tự — AU `9 6 9 1` (AUD không đứng đầu), SEI gửi sau frame 6000 dính vào frame 9000.
+(3) Không có số đếm để biết trên server việc ghép có chạy: thêm metric
+`media_ai_video_decoder_param_set_merges_total` (C `param_set_merges` → `video.Stats.ParamSetMerges` →
+`pipeline.VideoStats.ParamSetMerges`). Nit thứ tư (test coordinator chờ cố định 500 ms có thể chập chờn)
+không tái hiện: 15/15 pass với `-race` khi mọi nhân CPU bận.
+
+Bản thứ hai ghép 1 SPS + 1 PPS từ cache. `/code-review` lượt 2, đã tái hiện: (F1, important) nguồn nhiều PPS id
+— x264 thêm gói PPS id 1 có marker sau mỗi PPS 0: bật ghép **0/45 frame**, tắt 30/45 (PPS 0 không bao giờ tới
+decoder); (F2) SPS/PPS ghép vào tính vào `max_access_unit_size` — giới hạn 64, IDR 60 byte bị bỏ, chờ IDR;
+(F3) SPS, PPS, SEI đều có marker trước IDR: SPS/PPS đi cùng AU SEI — giải mã không đổi (45/45), chỉ sửa
+comment; (F4) hàm test `video_h264_parser_probe` nằm trong binary gateway — giữ, để test thứ tự chạy mặc định;
+F5 (như nit thứ tư) lại không tái hiện, 15/15. Sửa F1 bằng giữ theo id, F2 bằng `inserted_bytes`.
+
+Bản thứ ba giữ SPS/PPS theo id riêng cho việc ghép, xoá khi mất gói; nhánh chờ IDR vẫn dùng cache 1 SPS + 1
+PPS. `/code-review` lượt 3, đã tái hiện: (R1) nhiều PPS id + mất gói ngay sau các access unit SPS, PPS 0, PPS 1
+(đã giữ, chưa tới decoder) và trước IDR 2 — bật ghép **15/45 frame**, tắt 30/45 (IDR 2 chỉ được ghép SPS +
+PPS 1); cùng nguyên nhân cache 1 bản: mất GOP đầu với nguồn nhiều id ở cả hai chế độ (30/45, có từ trước). Mất
+gói giữa GOP thì không tái hiện (decoder đã có PPS 0, 20 = 20 frame). (R5, có từ trước) SPS cụt ghi đè cache:
++1 lỗi decode, không mất frame (36 = 36). Sửa R1 và R5 bằng một cache theo id cho cả hai việc (ở trên).
+(R2) EOS, (R3) thứ tự SPS/PPS, (R4) AU vượt giới hạn: chỉ ghi tài liệu (§6); (R6) = F4, giữ; (R7) comment
+`config.go` sai, đã sửa; (R8) test phát lại trace đòi `decode_errors` 0 sẽ hỏng với trace mất gói — không tái
+hiện: bỏ một gói FU-A giữa frame P cả 6 luồng trace 12-08 vẫn 0 (parser chờ IDR, không đưa AU hỏng).
+
+`/code-review` lượt 4 (8 nit), đã tái hiện: (N5) `merge_parameter_sets: false` không trả về hành vi trước — IDR
+đầu `7 8 8 5` (HEAD `7 8 5`), trái quy tắc cấu hình bật/tắt: sửa, tắt dùng lại SPS + PPS cuối cùng (`last_sps_`,
+`last_pps_`); phát lại hai trace khi tắt khớp HEAD từng luồng (trace 12-08: 176 dòng `no frame!`, `decode_errors`
+12/10/64/62/14/14, cùng số frame). (N6) `TestDecoder_MFTraceReplay` mặc định chỉ phát trace 12-03: nay mặc định
+cả hai trace (thiếu thì bỏ qua), `decode_errors` 0 chỉ bắt buộc với trace mặc định, `MF_TRACE_PCAP` thì ghi log.
+(N8) comment test đặt sai hàm: sửa. (N1–N4) chỉ ghi tài liệu (§6). (N7) = F4, giữ.
+
+`/code-review` lượt 5: không lỗi code (reviewer so nhánh tắt với HEAD, chạy test WSL); 5 nit, đã tái hiện và sửa:
+(M1) `TestDecoder_MFTraceReplay` nay chạy cả chế độ tắt với trace mặc định — cùng số frame, `decode_errors` khi tắt =
+`param_set_merges` khi bật — và đòi trace 12-08 có ghép (đột biến bỏ SPS ở nhánh tắt: FAIL, 126/141 frame); (M2)
+dòng skip chỉ cách giải nén `data/trace/20261208083732_trace.tar.gz` (tar không nén, file ở gốc archive); (M3)
+`TestAUBoundaryPendingOverflowAtSlice` thêm biến thể tắt (IDR 40 byte); (M4) comment đầu `mf_rtp_compat_test.go`;
+(M5) graph graphify chưa cập nhật: chạy lại `graphify update .`.
+
+**Công tắc** `video.rtp_compat.merge_parameter_sets` (mặc định `true`; `false` = hành vi trước khi có tính năng,
+kể cả nhánh hết chờ IDR: IDR chỉ được ghép SPS + PPS cuối cùng — mọi id, kể cả bản cụt — và chúng tính vào
+`max_access_unit_size`; cache theo id chỉ dùng khi bật). Đường đi:
+`config.VideoRTPCompatSection.MergeParameterSets` → `coordinator.Config.VideoDisableParamSetMerge` →
+`pipeline.VideoSessionConfig.DisableParamSetMerge` → `video.Config.DisableParamSetMerge` → C
+`disable_param_set_merge` → `H264RtpParser(…, merge_param_sets)`. Log khởi động in
+`rtp_compat_merge_parameter_sets`. Có trong 6 file `config/gateway-*video*.yaml`; configmap
+`deploy/k8s/configmap.yaml` và `../deploy/media-ai-config.yaml` không có mục `video` nên dùng mặc định.
+
+**Kiểm chứng** (WSL, CGO, FFmpeg 8.1.3, 2026-12-08):
+
+- Test mới (hồi quy): `TestAUBoundaryParamSetsWithoutSlice` (SPS/PPS có marker; STAP-A SPS/PPS có marker và
+  timestamp riêng; không marker, SPS/PPS timestamp riêng; AU chỉ AUD/SEI, SEI sau frame, SPS/PPS kèm SEI, end
+  of sequence: không ghép — mỗi trường hợp so bật/tắt và số `ParamSetMerges`), `TestAUBoundaryParamSetCacheLimit`
+  (lượt 3: id vượt giới hạn cache không vào cache, AU của nó ra decoder), `TestAUBoundaryWaitIDRParamSetsCountedWhenOff`
+  (lượt 4 N5: tắt ghép, SPS + PPS ghép vào IDR tính vào giới hạn như trước),
+  `TestAUBoundaryRepeatedParamSetsKeepIDR` (review nit 1: 20 cặp SPS/PPS, `max_access_unit_size` 64 — IDR
+  không mất), `TestAUBoundaryInsertedParamSetsNotCountedInLimit` (lượt 2 F2), case SPS cụt không ghép,
+  `TestMergedAccessUnitNALOrder` (review nit 2: loại NAL từng AU, AUD đứng đầu, SEI không dời, SPS/PPS riêng
+  của AU đứng sau cùng; lượt 2 F1: nhiều PPS id giữ đủ, cùng id chỉ một bản; đọc AU qua `probeAccessUnits` —
+  `h264_parser_probe.go/.cpp`, chỉ test dùng, vì cgo không dùng được trong `_test.go`),
+  `TestStartupParamSetsAllIDs` (lượt 3 R1: SPS, PPS 0, PPS 1 trước IDR đầu → IDR `7 8 8 5`; tắt `7 8 5` như trước),
+  `TestTruncatedSPSNotCached` (lượt 3 R5: IDR sau mất gói được ghép SPS 5 byte, không phải SPS cụt 4 byte; tắt:
+  SPS cụt như trước), `TestDecoder_MarkerOnParamSetsMultiplePPS` (x264 + PPS id 1: bật 45/45 frame, 0 lỗi; tắt
+  30/45 như trước — mất GOP đầu; lượt 2 trước khi sửa 0/45, lượt 3 trước khi sửa 30/45),
+  `TestDecoder_MultiplePPSLossBeforeIDR` (lượt 3 R1: mất gói trước IDR 2 — bật 45/45, trước khi sửa 15; tắt 30/45), `TestDecoder_MarkerOnParamSets` (x264 45 frame, 3 IDR: bật
+  0 lỗi, 45 AU, 4 lần ghép; tắt 4 lỗi, 49 AU), `TestStartVideo_RTPCompatParamSetMerge` (coordinator: bật 0
+  lỗi / 2 lần ghép, tắt 2 lỗi / 0), metric trong `controlplane/video_loss_metrics_test.go`,
+  `config/video_rtp_compat_test.go`. `TestDecoder_MFTraceReplay` thêm điều kiện `decode_errors` 0. Mỗi test
+  hành vi đã FAIL trước khi sửa; test thứ tự còn được kiểm bằng hai đột biến tạm (bỏ điều kiện AUD; coi
+  AUD/SEI như SPS/PPS): đều FAIL.
+- Trace 2026-12-08 (chạy lại sau lượt 3, số không đổi): 0 dòng `no frame!` (trước 176), `decode_errors` 0 cả 6 luồng, `param_set_merges`
+  12/10/64/62/14/14 (đúng bằng `decode_errors` của code HEAD), số frame giải mã không đổi so với HEAD (352,
+  343, 2259, 2254, 447, 442). Trace 12-03 (không marker): số frame, `decode_errors` 0 giống HEAD,
+  `param_set_merges` 0. `go vet ./...`, `go test ./...` pass.
+- `corrupted_au` 8 ở cổng 20004 có từ trước: luồng bắt đầu giữa FU-A của một IDR (8 mảnh không có start).

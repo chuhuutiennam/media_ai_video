@@ -196,6 +196,11 @@ type VideoRTPCompatSection struct {
 	// ArrivalTimestamp: RTP timestamp của frame không tăng thì timestamp_ms (lấy mẫu infer_fps, gửi AI)
 	// theo giờ nhận gói, tăng ít nhất 1 ms mỗi frame. false = luôn theo RTP timestamp.
 	ArrivalTimestamp bool `yaml:"arrival_timestamp"`
+	// MergeParameterSets: AU không có slice, chỉ gồm SPS/PPS (MF trace 2026-12-08 bật marker trên gói SPS, PPS
+	// đứng riêng) không đưa riêng cho decoder (libavcodec in "no frame!", decode_errors tăng): mọi SPS/PPS đã
+	// nhận (mỗi id bản mới nhất) đứng đầu frame kế tiếp. Metric media_ai_video_decoder_param_set_merges_total.
+	// false = như trước khi có tính năng, kể cả IDR sau mất gói chỉ được ghép SPS + PPS cuối cùng.
+	MergeParameterSets bool `yaml:"merge_parameter_sets"`
 }
 
 // VideoJitterSection: jitter buffer riêng cho RTP video từ MF.
@@ -392,7 +397,7 @@ func Default() GatewayConfig {
 			JPEGQuality:       80,
 			DefaultEffectType: "bg_blur",
 			FrameQueueSize:    3, // queue ngắn, drop-oldest — ưu tiên latency hơn đầy đủ
-			RTPCompat:         VideoRTPCompatSection{InferFrameBoundary: true, ArrivalTimestamp: true},
+			RTPCompat:         VideoRTPCompatSection{InferFrameBoundary: true, ArrivalTimestamp: true, MergeParameterSets: true},
 			SampleBurst:       pipeline.DefaultSampleBurst,
 			AI: VideoAISection{
 				SourceMaxDimension: 640,
@@ -696,6 +701,7 @@ func (c GatewayConfig) ToCoordinatorConfig() coordinator.Config {
 		VideoEngine: c.Video.AI.EngineTarget != "", VideoSourceMaxDimension: c.Video.AI.SourceMaxDimension,
 		VideoDisableFrameBoundaryInference: !c.Video.RTPCompat.InferFrameBoundary,
 		VideoDisableArrivalTimestamps:      !c.Video.RTPCompat.ArrivalTimestamp,
+		VideoDisableParamSetMerge:          !c.Video.RTPCompat.MergeParameterSets,
 		VideoSampleBurst:                   c.Video.SampleBurst,
 
 		VideoServiceProfiles: c.videoServiceProfiles(),

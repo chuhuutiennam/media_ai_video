@@ -114,11 +114,15 @@ video:
   # 1 = không bù: mỗi frame cách frame lấy trước ≥ 1/fps − 1 ms (trace MF 15 fps: segmentation 15 fps ra ~8.4 fps).
   sample_burst: 2                   # 1..8 (mặc định 2); chung mọi dịch vụ
   # Nguồn RTP H.264 không theo RFC 6184. MF thật (trace server 2026-12-03) gửi RTP timestamp luôn 0 và không
-  # bật marker: thiếu hai mục này gateway không ra frame nào, AI không nhận gì. Luồng chuẩn (có marker,
+  # bật marker: thiếu hai mục đầu gateway không ra frame nào, AI không nhận gì. Luồng chuẩn (có marker,
   # timestamp tăng) không bị ảnh hưởng. Metric: media_ai_video_decoder_inferred_frame_boundaries_total.
+  # Trace 2026-12-08: MF bật marker cả trên gói SPS, PPS đứng riêng; tắt merge_parameter_sets thì mỗi gói đó
+  # thành một frame rỗng: stderr "[h264 @ 0x…] no frame!", decode_errors tăng (không mất frame). Xem
+  # docs/giai-phap-video-rtp-mf-compat.md §7.
   rtp_compat:
     infer_frame_boundary: true      # luồng chưa có gói marker: đóng frame khi slice đầu frame sau tới (trễ thêm ~1 frame)
     arrival_timestamp: true         # RTP timestamp không tăng: timestamp_ms (lấy mẫu infer_fps, gửi AI) theo giờ nhận gói
+    merge_parameter_sets: true      # frame chỉ có SPS/PPS (MF 2026-12-08 bật marker trên gói SPS, PPS) ghép vào frame sau, không để FFmpeg báo "no frame!"; metric media_ai_video_decoder_param_set_merges_total
   ai:
     max_active_streams: 200         # mẫu — trần chung mọi dịch vụ, ≥ tổng max_streams các target
     stream_timeout_sec: 0           # (mặc định) 0 = stream AI sống theo cuộc gọi; > 0 = cắt sau N giây, log "ai: video stream stopped"

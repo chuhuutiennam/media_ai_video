@@ -53,8 +53,9 @@ type Config struct {
 	GestureFPS, GestureMaxDimension, GestureMaxHands, GestureQueueSize int
 	VideoEngine                                                        bool
 	VideoSourceMaxDimension                                            int
-	// video.rtp_compat (đảo nghĩa để giá trị 0 = bật): nguồn RTP không bật marker / giữ nguyên timestamp.
-	VideoDisableFrameBoundaryInference, VideoDisableArrivalTimestamps bool
+	// video.rtp_compat (đảo nghĩa để giá trị 0 = bật): nguồn RTP không bật marker / giữ nguyên timestamp,
+	// AU chỉ có SPS/PPS ghép vào AU kế tiếp.
+	VideoDisableFrameBoundaryInference, VideoDisableArrivalTimestamps, VideoDisableParamSetMerge bool
 	// VideoSampleBurst: video.sample_burst (lấy mẫu bù tối đa N frame nguồn gửi dồn); 0 = mặc định pipeline (2).
 	VideoSampleBurst int
 
@@ -390,6 +391,7 @@ func (c *Coordinator) StartVideo(sess *session.Session) error {
 		DisableSegmentation: gestureOnly,
 
 		DisableFrameBoundaryInference: c.cfg.VideoDisableFrameBoundaryInference,
+		DisableParamSetMerge:          c.cfg.VideoDisableParamSetMerge,
 		DisableArrivalTimestamps:      c.cfg.VideoDisableArrivalTimestamps,
 		SampleBurst:                   c.cfg.VideoSampleBurst,
 	}

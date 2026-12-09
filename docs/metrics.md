@@ -307,6 +307,7 @@ Các counter `media_ai_jitter_*` cũ không bao phủ video jitter. Gateway bổ
 | decoder_sessions_waiting_idr | Gauge: số session đang chờ IDR sau khi mất gói |
 | decoder_oversize_frames_total | Frame bị bỏ vì độ phân giải vượt `video.max_width`/`max_height` (so theo khung, không phân biệt ngang/dọc). Không tính vào `decode_errors_total`. Lần đầu mỗi session có log WARN `pipeline: video: độ phân giải vượt video.max_width/max_height, bỏ frame` |
 | decoder_inferred_frame_boundaries_total | Frame decoder tự đóng khi slice đầu frame sau tới, vì nguồn không bật marker và giữ nguyên RTP timestamp (MF thật). Khác 0 là nguồn không theo RFC 6184; chỉ có khi bật `video.rtp_compat.infer_frame_boundary`. Lần đầu mỗi session có log INFO `pipeline: video: nguồn RTP không bật marker cuối frame, decoder tự đóng frame theo slice header`. Xem [giai-phap-video-rtp-mf-compat.md](giai-phap-video-rtp-mf-compat.md) |
+| decoder_param_set_merges_total | Access unit chỉ có SPS/PPS (không slice) decoder không giải mã riêng mà ghép SPS/PPS của nó (mỗi id bản mới nhất) vào đầu frame kế tiếp — nguồn bật marker trên gói SPS, PPS đứng riêng (MF thật, trace 2026-12-08: 2 mỗi IDR). Không ghép thì mỗi AU như vậy là một dòng libavcodec `no frame!` và +1 `decode_errors_total`. Chỉ có khi bật `video.rtp_compat.merge_parameter_sets`. Xem [giai-phap-video-rtp-mf-compat.md](giai-phap-video-rtp-mf-compat.md) §7 |
 
 Counter này được giữ trong vòng đời server/coordinator, không giữ reference tới
 session đã đóng. Không cộng lost và dropped như hai tập packet độc lập. Đối chiếu

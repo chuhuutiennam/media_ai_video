@@ -41,6 +41,7 @@ video:
   rtp_compat:                       # nguồn RTP không marker / timestamp không đổi (MF), xem gateway-video-ims.yaml
     infer_frame_boundary: true
     arrival_timestamp: true
+    merge_parameter_sets: true
   default_effect_type: bg_replace
   gesture:
     enabled: true

@@ -21,6 +21,9 @@ type VideoSessionConfig struct {
 	// DisableFrameBoundaryInference: decoder chỉ đóng frame theo marker / RTP timestamp đổi (RFC 6184).
 	// Mặc định còn đóng frame khi slice đầu frame sau tới (nguồn không bật marker như MF).
 	DisableFrameBoundaryInference bool
+	// DisableParamSetMerge: AU chỉ có SPS/PPS (MF bật marker trên gói SPS, PPS) ra decoder riêng như trước.
+	// Mặc định ghép vào đầu AU kế tiếp (không "no frame!", không tăng decode_errors).
+	DisableParamSetMerge bool
 	// DisableArrivalTimestamps: timestamp_ms của frame (lấy mẫu InferFPS / gesture FPS, gửi AI) luôn theo
 	// RTP timestamp. Mặc định: RTP timestamp không tăng (MF gửi luôn 0) thì theo giờ nhận gói.
 	DisableArrivalTimestamps bool
@@ -90,6 +93,10 @@ type sessionVideoPipeline struct {
 	inferredBoundaries atomic.Uint64
 	nativeInferred     uint64
 
+	// AU chỉ có SPS/PPS decoder ghép vào AU sau thay vì giải mã riêng (counter native, protected by mu).
+	paramSetMerges       atomic.Uint64
+	nativeParamSetMerges uint64
+
 	// Mất gói / chờ IDR: counter cộng dồn (worker pool lấy delta) và đợt chờ hiện tại.
 	packetGaps       atomic.Uint64
 	waitDrops        atomic.Uint64
@@ -120,6 +127,7 @@ func newSessionVideoPipeline(ctx context.Context, cfg VideoSessionConfig, frameO
 		MaxWidth:                   cfg.MaxWidth,
 		MaxHeight:                  cfg.MaxHeight,
 		DisableAUBoundaryInference: cfg.DisableFrameBoundaryInference,
+		DisableParamSetMerge:       cfg.DisableParamSetMerge,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("pipeline: video: %w", err)
@@ -166,6 +174,7 @@ func (sp *sessionVideoPipeline) push(pkt MediaPacket) {
 		sp.trackLoss(st, atMs)
 		sp.trackOversize(st)
 		sp.trackInferredBoundaries(st)
+		sp.trackParamSetMerges(st)
 	}()
 
 	sp.packetsIn.Add(1)
@@ -242,6 +251,16 @@ func (sp *sessionVideoPipeline) trackInferredBoundaries(st video.Stats) {
 	}
 	sp.inferredBoundaries.Add(st.InferredAUBoundaries - sp.nativeInferred)
 	sp.nativeInferred = st.InferredAUBoundaries
+}
+
+// trackParamSetMerges cộng số AU chỉ có SPS/PPS (nguồn bật marker trên gói SPS, PPS đứng riêng — MF) decoder
+// ghép vào AU sau thay vì giải mã riêng (libavcodec "no frame!"). Gọi dưới sp.mu.
+func (sp *sessionVideoPipeline) trackParamSetMerges(st video.Stats) {
+	if st.ParamSetMerges <= sp.nativeParamSetMerges {
+		return
+	}
+	sp.paramSetMerges.Add(st.ParamSetMerges - sp.nativeParamSetMerges)
+	sp.nativeParamSetMerges = st.ParamSetMerges
 }
 
 // mediaTimestamp trả timestamp_ms của frame cho lấy mẫu và gửi AI: bình thường theo RTP timestamp

@@ -45,6 +45,7 @@ video:
   rtp_compat:                       # nguồn RTP không marker / timestamp không đổi (MF), xem gateway-video-ims.yaml
     infer_frame_boundary: true
     arrival_timestamp: true
+    merge_parameter_sets: true
   ai:
     max_active_streams: 40        # giới hạn mặc định mỗi target khi services.*.ai.max_streams = 0
     max_retry: 3                  # AI lỗi giữa cuộc gọi (kể cả worker restart) → mở lại, chọn lại target; tối đa 3 lần lỗi liên tiếp, 0 = không mở lại
